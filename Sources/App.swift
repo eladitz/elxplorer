@@ -58,6 +58,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        // `--snapshot-cleanup out.png folder [0|1|2]`: scans the folder, shows that list (biggest, duplicates, junk),
+        // selects the first file and draws the window. Nothing is moved.
+        if let i = args.firstIndex(of: "--snapshot-cleanup"), i + 2 < args.count {
+            let tab = i + 3 < args.count ? Int(args[i + 3]) ?? 0 : 0
+            Cleaner.snapshotDone = {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    guard let w = Cleaner.shared?.window else { exit(1) }
+                    if let tabs = w.contentView?.subviews.compactMap({ $0 as? NSSegmentedControl }).first {
+                        tabs.selectedSegment = tab
+                        _ = tabs.sendAction(tabs.action, to: tabs.target)
+                    }
+                    if let o = w.contentView?.subviews.compactMap({ ($0 as? NSScrollView)?.documentView as? NSOutlineView }).first {
+                        o.selectRowIndexes([tab == 1 ? 1 : 0], byExtendingSelection: false)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        if let frame = w.contentView?.superview, let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) {
+                            frame.cacheDisplay(in: frame.bounds, to: rep)
+                            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+                        }
+                        exit(0)
+                    }
+                }
+            }
+            Cleaner.show(URL(fileURLWithPath: args[i + 2]))
+            return
+        }
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             let folder = i + 2 < args.count ? URL(fileURLWithPath: args[i + 2]) : Home.url
             let browser = newWindow(folder)
@@ -249,6 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     @objc func donate(_ sender: Any?) { NSWorkspace.shared.open(Donation.page) }
     @objc func uninstallApps(_ sender: Any?) { Uninstaller.show() }
+    @objc func cleanUp(_ sender: Any?) { Cleaner.show() }
     @objc func checkForUpdates(_ sender: Any?) { Task { await Updater.check(manual: true) } }
 
     @objc func restoreFinder(_ sender: Any?) {
@@ -329,6 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             nil,
             // Sandboxed, it can't touch other apps' files.
             Distribution.appStore ? Self.omitted : item("Uninstall Apps…", #selector(uninstallApps(_:)), "u", [.command, .shift], target: self),
+            Distribution.appStore ? Self.omitted : item("Clean Up Drive…", #selector(cleanUp(_:)), "j", [.command, .shift], target: self),
             Distribution.appStore ? Self.omitted : NSMenuItem.separator(),
             item("Properties", #selector(Browser.showProperties(_:)), "i"),
         ])

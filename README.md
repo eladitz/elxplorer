@@ -33,6 +33,7 @@ Elxplorer takes the ten most common Finder complaints and answers each one:
 | Previews and metadata are limited | A **preview pane** that opens by itself for pictures, video, audio, **PDF, text and code, and 3D models** (STL, 3MF, OBJ, PLY, USDZ… drag to turn them), with details such as dimensions, camera, duration and pages. Several files show as a **pile**, newest on top. |
 | Bugs and odd layouts | Plain, standard AppKit; the window never resizes itself. |
 | Dragging an app to the Trash leaves its files behind | **File ▸ Uninstall Apps…** (⇧⌘U) lists every app with what it is, who made it, its size and when you last opened it. Uninstalling shows **every file that will go** (settings, caches, containers, login helpers, receipts) before anything moves; untick what to keep, **copy files out first**, and everything lands in the Trash with Put Back. |
+| The disk fills up and you can't tell what with | **File ▸ Clean Up Drive…** (⇧⌘J), or right-click a folder: **biggest files first**, **exact duplicates** (checked byte for byte) and **junk** (caches, logs, crash reports, Xcode leftovers, unfinished downloads, old installers). Every row says **what the file is**; **More Info** asks Claude whether it's safe to remove, using your Claude Code login and only the file's name, place, size and dates. Cloud-only files are never downloaded. |
 
 <p align="center">
   <img src="docs/search.png" width="410" alt="Search with filters">

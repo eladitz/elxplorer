@@ -1059,6 +1059,12 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     /// The escape hatch: the same files in Finder (asked for by name, so it works even when Elxplorer is the default).
+    /// Clean Up on the selected folder, or on this one.
+    @objc func cleanUpHere(_ sender: Any?) {
+        let target = selection.count == 1 && list.selectedItems.first?.isFolder == true ? selection[0] : folder
+        Cleaner.show(target ?? Home.url)
+    }
+
     @objc func uninstallApp(_ sender: Any?) {
         guard let app = selection.first(where: { $0.pathExtension.lowercased() == "app" }) else { return }
         Uninstaller.show(uninstalling: app)
@@ -1233,6 +1239,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
                             ("Web Page", #selector(newHTML(_:)), nil)])
             menu.addItem(.separator())
             _ = add("Sort Files by Swiping…", #selector(swipeSort(_:)))
+            if !Distribution.appStore { _ = add("Clean Up This Folder…", #selector(cleanUpHere(_:))) }
             _ = add("Open in Terminal", #selector(openTerminal(_:)))
             _ = add("Copy Path", #selector(copyPath(_:)))
             _ = add("Pin to Quick access", #selector(pinFolder(_:)))
@@ -1293,6 +1300,9 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         }
         if Self.elingo != nil, !chosen.isEmpty, chosen.allSatisfy({ $0.url.pathExtension.lowercased() == "pdf" }) {
             _ = add("Translate with Elingo", #selector(translateWithElingo(_:)))
+        }
+        if chosen.count == 1, chosen[0].isFolder, !Distribution.appStore {
+            _ = add("Clean Up “\(chosen[0].name)”…", #selector(cleanUpHere(_:)))
         }
         if chosen.count == 1, chosen[0].isFolder {
             _ = add("Pin to Quick access", #selector(pinFolder(_:)))
