@@ -456,6 +456,7 @@ final class Uninstaller: NSWindowController, NSWindowDelegate, NSTableViewDataSo
         if !outcome.failed.isEmpty {
             text += "\n\nThese couldn't be moved:\n" + outcome.failed.prefix(8).map { "• " + Home.abbreviate($0.path) }.joined(separator: "\n")
             if outcome.failed.count > 8 { text += "\n…and \(outcome.failed.count - 8) more" }
+            if let reason = outcome.reason { text += "\n\n" + reason }
         }
         alert.informativeText = text
         alert.beginSheetModal(for: window)
@@ -466,7 +467,7 @@ final class Uninstaller: NSWindowController, NSWindowDelegate, NSTableViewDataSo
 /// The sheet listing everything that will go.
 @MainActor
 final class UninstallReview: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-    struct Outcome { var moved: Int; var bytes: Int64; var failed: [URL] }
+    struct Outcome { var moved: Int; var bytes: Int64; var failed: [URL]; var reason: String? }
 
     let app: InstalledApp
     let window: NSWindow
@@ -748,11 +749,11 @@ final class UninstallReview: NSObject, NSTableViewDataSource, NSTableViewDelegat
         spinner.startAnimation(nil)
         // Inner items first, so a folder's contents never vanish under a file listed separately.
         let urls = ticked.map(\.url).sorted { $0.path.count > $1.path.count }
-        Uninstall.trash(urls) { [weak self] failed in
+        Uninstall.trash(urls) { [weak self] failed, reason in
             guard let self else { return }
             let failedPaths = Set(failed.map(\.path))
             let moved = ticked.filter { !failedPaths.contains($0.url.path) }
-            self.close(Outcome(moved: moved.count, bytes: moved.reduce(Int64(0)) { $0 + ($1.size ?? 0) }, failed: failed))
+            self.close(Outcome(moved: moved.count, bytes: moved.reduce(Int64(0)) { $0 + ($1.size ?? 0) }, failed: failed, reason: reason))
         }
     }
 

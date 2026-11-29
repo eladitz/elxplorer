@@ -314,26 +314,52 @@ enum Uninstall {
 
     static func isRunning(_ app: InstalledApp) -> Bool { !runningCopies(app).isEmpty }
 
-    /// Moves everything to the Trash (with Put Back). Items that need an administrator go through Finder, which asks
-    /// for the password itself. Calls back on the main thread with whatever couldn't be moved.
+    /// Moves everything to the Trash. Your own files go the usual way, with Put Back. Files owned by the system
+    /// (an app installed as root, /Library helpers) are moved there with your administrator password, through
+    /// macOS's own password dialog. Calls back with whatever couldn't be moved and, if any, the reason.
     @MainActor
-    static func trash(_ urls: [URL], done: @escaping (_ failed: [URL]) -> Void) {
+    static func trash(_ urls: [URL], done: @escaping (_ failed: [URL], _ reason: String?) -> Void) {
         NSWorkspace.shared.recycle(urls) { _, _ in
-            let left = urls.filter { (try? FileManager.default.attributesOfItem(atPath: $0.path)) != nil }
-            guard !left.isEmpty else { return done([]) }
-            DispatchQueue.global(qos: .userInitiated).async {
-                let list = left.map { "POSIX file \"\($0.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\"" }
-                    .joined(separator: ", ")
-                let script = Process()
-                script.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                script.arguments = ["-e", "tell application \"Finder\" to delete {\(list)}"]
-                script.standardOutput = FileHandle.nullDevice
-                script.standardError = FileHandle.nullDevice
-                try? script.run()
-                script.waitUntilExit()
-                let still = left.filter { (try? FileManager.default.attributesOfItem(atPath: $0.path)) != nil }
-                DispatchQueue.main.async { done(still) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let left = urls.filter(exists)
+                    guard !left.isEmpty else { return done([], nil) }
+                    let reason = trashAsAdmin(left)
+                    let still = left.filter(exists)
+                    done(still, still.isEmpty ? nil : reason ?? "macOS didn't allow it.")
+                }
             }
         }
+    }
+
+    private static func exists(_ url: URL) -> Bool { (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil }
+
+    /// One password prompt for all of them. Each lands in ~/.Trash under its own name, or with the time added
+    /// when that name is already there. Returns the error macOS gave, if any.
+    @MainActor
+    private static func trashAsAdmin(_ urls: [URL]) -> String? {
+        func sh(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let trash = Home.url.appendingPathComponent(".Trash").path
+        let stamp = { let f = DateFormatter(); f.dateFormat = "HH.mm.ss"; return f.string(from: Date()) }()
+        var lines: [String] = []
+        for url in urls {
+            let name = url.lastPathComponent
+            let ext = url.pathExtension, stem = url.deletingPathExtension().lastPathComponent
+            let alt = stem + " " + stamp + (ext.isEmpty ? "" : "." + ext)
+            let dest = trash + "/" + name, other = trash + "/" + alt
+            lines.append("if [ -e \(sh(dest)) ]; then /bin/mv \(sh(url.path)) \(sh(other)); else /bin/mv \(sh(url.path)) \(sh(dest)); fi")
+        }
+        let command = lines.joined(separator: "; ")
+        let quoted = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let prompt = "Elxplorer needs your password to move system files to the Trash."
+        var error: NSDictionary?
+        NSAppleScript(source: "do shell script \"\(quoted)\" with prompt \"\(prompt)\" with administrator privileges")?.executeAndReturnError(&error)
+        guard let error else { return nil }
+        if (error[NSAppleScript.errorNumber] as? Int) == -128 { return "The password request was cancelled." }
+        let message = error[NSAppleScript.errorMessage] as? String ?? "\(error)"
+        if message.contains("Operation not permitted") {
+            return "macOS blocked it (App Management). Allow Elxplorer in System Settings › Privacy & Security › App Management, then try again."
+        }
+        return message
     }
 }
