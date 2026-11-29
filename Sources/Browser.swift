@@ -10,6 +10,27 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
                      NSSplitViewDelegate {
     static private(set) var all: [Browser] = []
 
+    // Side by side: the right pane is a Browser of its own (its own list, history, search and actions), living
+    // inside this window instead of having one. In the responder chain it comes before the window, so the menus
+    // and toolbar act on whichever pane you're in.
+    private(set) weak var host: Browser?       // set on a right pane: the window's main Browser
+    private(set) var peer: Browser?            // set on a main Browser: its right pane
+    private var peerFromTab = false
+    private var peerHasFocus = false
+    private var responderWatch: NSKeyValueObservation?
+    private let duo = NSSplitView()
+    private let duoLayout = DuoLayout()
+    private let pane = NSView()                // search bar, panes and status bar of this Browser
+    private let root = NSView()
+    private let focusLine = NSView()
+    private let paneHeader = NSStackView()
+    private var paneHeaderHeight: NSLayoutConstraint!
+    private let paneAddress = AddressBar()     // the left side's, while side by side (the right side uses `address`)
+    private let paneSearch = NSSearchField()
+    private let compareBar = CompareBar()
+    private var compareBarHeight: NSLayoutConstraint!
+    private var compareSession: CompareSession?
+
     private(set) var folder: URL?
     private var history: [URL] = []
     private var future: [URL] = []
@@ -33,6 +54,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     let address = AddressBar()
     let searchField = NSSearchField()
     let preview = PreviewPane()
+    private let previewOpener = PreviewOpener()
     private let status = NSTextField(labelWithString: "")
     private let searchBar = NSStackView()
     private let scopeLabel = NSTextField(labelWithString: "")
@@ -57,18 +79,30 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         return NSSize(width: w, height: h)
     }
 
-    init(url: URL) {
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: Self.savedSize),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.tabbingMode = .preferred
-        window.tabbingIdentifier = "Elxplorer"
-        window.toolbarStyle = .unified
-        window.titleVisibility = .hidden   // the address bar says where you are; tabs still show the folder name
-        window.minSize = NSSize(width: 560, height: 320)
-        window.isReleasedWhenClosed = false
-        super.init(window: window)
-        window.delegate = self
-        buildToolbar()
+    /// A right pane uses its host's window: sheets, focus and the rest all happen there.
+    override var window: NSWindow? {
+        get { host?.window ?? super.window }
+        set { super.window = newValue }
+    }
+
+    /// `beside`: this is the right pane of that Browser's window, not a window of its own.
+    init(url: URL, beside: Browser? = nil) {
+        host = beside
+        var own: NSWindow?
+        if beside == nil {
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: Self.savedSize),
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            window.tabbingMode = .preferred
+            window.tabbingIdentifier = "Elxplorer"
+            window.toolbarStyle = .unified
+            window.titleVisibility = .hidden   // the address bar says where you are; tabs still show the folder name
+            window.minSize = NSSize(width: 560, height: 320)
+            window.isReleasedWhenClosed = false
+            own = window
+        }
+        super.init(window: own)
+        own?.delegate = self
+        if beside == nil { buildToolbar() }
         buildContent()
         Self.all.append(self)
         NotificationCenter.default.addObserver(forName: Settings.changed, object: nil, queue: .main) { [weak self] _ in
@@ -101,8 +135,15 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     func windowWillClose(_ notification: Notification) {
+        closeCompare()
+        peer?.retire()
+        retire()
+    }
+
+    private func retire() {
         searchRun?.cancel()
         watcher = nil
+        FolderSizes.shared.release(list)
         Self.all.removeAll { $0 === self }
     }
 
@@ -116,7 +157,6 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         sidebar.host = self
         address.onNavigate = { [weak self] text in self?.go(toTyped: text) }
 
-        let content = NSView()
         searchBar.orientation = .horizontal
         searchBar.spacing = 8
         searchBar.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
@@ -146,36 +186,329 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         }
         split.delegate = self
         preview.isHidden = true   // shown by updatePreview() when wanted
+        preview.onClose = { [weak self] in self?.closePreview() }
+        previewOpener.onOpen = { [weak self] in self?.openPreview() }
 
         status.font = .systemFont(ofSize: 11)
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
 
-        for v in [menuBar, searchBar, split, status] as [NSView] {
+        buildPaneHeader()
+        for v in [paneHeader, searchBar, split, status, focusLine, previewOpener] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(v)
+            pane.addSubview(v)
         }
+        focusLine.wantsLayer = true
+        focusLine.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        focusLine.isHidden = true
         searchBarHeight = searchBar.heightAnchor.constraint(equalToConstant: 0)
-        menuBarHeight = menuBar.heightAnchor.constraint(equalToConstant: Settings.shared.showMenuBar ? 26 : 0)
-        menuBar.isHidden = !Settings.shared.showMenuBar
+        paneHeaderHeight = paneHeader.heightAnchor.constraint(equalToConstant: host != nil ? 34 : 0)
         NSLayoutConstraint.activate([
-            menuBar.topAnchor.constraint(equalTo: content.topAnchor),
-            menuBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            menuBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            menuBarHeight,
-            searchBar.topAnchor.constraint(equalTo: menuBar.bottomAnchor),
-            searchBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            searchBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            paneHeader.topAnchor.constraint(equalTo: pane.topAnchor),
+            paneHeader.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
+            paneHeader.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
+            paneHeaderHeight,
+            focusLine.topAnchor.constraint(equalTo: pane.topAnchor),
+            focusLine.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
+            focusLine.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
+            focusLine.heightAnchor.constraint(equalToConstant: 2),
+            searchBar.topAnchor.constraint(equalTo: paneHeader.bottomAnchor),
+            searchBar.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
+            searchBar.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
             searchBarHeight,
             split.topAnchor.constraint(equalTo: searchBar.bottomAnchor),
-            split.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            split.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            split.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
+            split.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
+            previewOpener.trailingAnchor.constraint(equalTo: split.trailingAnchor),
+            previewOpener.centerYAnchor.constraint(equalTo: split.centerYAnchor),
             status.topAnchor.constraint(equalTo: split.bottomAnchor, constant: 3),
-            status.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 10),
-            status.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10),
-            status.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -4),
+            status.leadingAnchor.constraint(equalTo: pane.leadingAnchor, constant: 10),
+            status.trailingAnchor.constraint(equalTo: pane.trailingAnchor, constant: -10),
+            status.bottomAnchor.constraint(equalTo: pane.bottomAnchor, constant: -4),
         ])
-        window?.contentView = content
+        if host != nil {
+            sidebar.scroll.isHidden = true
+            pane.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(pane)
+            NSLayoutConstraint.activate([
+                pane.topAnchor.constraint(equalTo: root.topAnchor), pane.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+                pane.leadingAnchor.constraint(equalTo: root.leadingAnchor), pane.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            ])
+        } else {
+            buildMainPane()
+        }
+    }
+
+    private func buildMainPane() {
+        duo.isVertical = true
+        duo.dividerStyle = .thin
+        duoLayout.sidebarWidth = { [weak self] in self?.sidebar.scroll.frame.width ?? 0 }
+        duo.delegate = duoLayout
+        pane.translatesAutoresizingMaskIntoConstraints = true
+        duo.addSubview(pane)
+        compareBar.isHidden = true
+        for v in [menuBar, compareBar, duo] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(v)
+        }
+        menuBarHeight = menuBar.heightAnchor.constraint(equalToConstant: Settings.shared.showMenuBar ? 26 : 0)
+        menuBar.isHidden = !Settings.shared.showMenuBar
+        compareBarHeight = compareBar.heightAnchor.constraint(equalToConstant: 0)
+        NSLayoutConstraint.activate([
+            menuBar.topAnchor.constraint(equalTo: root.topAnchor),
+            menuBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            menuBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            menuBarHeight,
+            compareBar.topAnchor.constraint(equalTo: menuBar.bottomAnchor),
+            compareBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            compareBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            compareBarHeight,
+            duo.topAnchor.constraint(equalTo: compareBar.bottomAnchor),
+            duo.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            duo.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            duo.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+        window?.contentView = root
+    }
+
+    /// Side by side, each side has its own row above its list: back, forward, up, the folders and search.
+    private func buildPaneHeader() {
+        func button(_ symbol: String, _ label: String, _ action: Selector) -> NSButton {
+            let b = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: label)!, target: self, action: action)
+            b.isBordered = false
+            b.toolTip = label
+            b.widthAnchor.constraint(equalToConstant: 24).isActive = true
+            return b
+        }
+        let right = host != nil
+        let path = right ? address : paneAddress
+        let search = right ? searchField : paneSearch
+        search.delegate = self
+        search.sendsSearchStringImmediately = false
+        search.controlSize = .small
+        search.widthAnchor.constraint(equalToConstant: 150).isActive = true
+        path.onNavigate = { [weak self] text in self?.go(toTyped: text) }
+        path.setContentHuggingPriority(.init(1), for: .horizontal)
+        path.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        var views: [NSView] = [button("chevron.left", "Back", #selector(goBack(_:))), button("chevron.right", "Forward", #selector(goForward(_:))),
+                               button("arrow.up", "Up", #selector(goUp(_:))), path, search]
+        if right { views.append(button("xmark", "Close this side", #selector(closeSide(_:)))) }
+        paneHeader.setViews(views, in: .leading)
+        paneHeader.orientation = .horizontal
+        paneHeader.spacing = 4
+        paneHeader.edgeInsets = NSEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
+        paneHeader.isHidden = !right
+    }
+
+    /// The left side's row replaces the toolbar's address and search, which would only repeat them.
+    private func setLeftHeader(shown: Bool) {
+        paneHeader.isHidden = !shown
+        paneHeaderHeight.constant = shown ? 34 : 0
+        if shown { paneSearch.stringValue = searchField.stringValue }
+        for item in window?.toolbar?.items ?? [] where item.itemIdentifier == Item.address || item.itemIdentifier == Item.search {
+            if #available(macOS 15, *) { item.isHidden = shown } else { item.view?.isHidden = shown }
+        }
+    }
+
+    // MARK: Side by side
+
+    /// The Browser you're working in: this one, or the side of its window that has the focus.
+    var focused: Browser {
+        if let host { return host.focused }
+        return peerHasFocus ? peer ?? self : self
+    }
+
+    @objc func toggleSideBySide(_ sender: Any?) {
+        let main = host ?? self
+        if main.peer != nil { main.closeSide(fromMenu: true) } else { main.openSide() }
+    }
+
+    /// Two tabs side by side: the next tab moves in beside this one. With no other tab, this folder opens again.
+    private func openSide() {
+        let tabs = window?.tabbedWindows ?? []
+        let here = tabs.firstIndex { $0 === window } ?? 0
+        let next = tabs.isEmpty ? nil : tabs[(here + 1) % tabs.count]
+        if let next, next !== window, let other = next.windowController as? Browser, let url = other.folder {
+            next.close()
+            peerFromTab = true
+            _ = showBeside(url)
+        } else if let folder {
+            _ = showBeside(folder)
+        }
+    }
+
+    /// Opens a folder in the right pane, making room for it if it isn't open yet.
+    @discardableResult
+    func showBeside(_ url: URL) -> Browser? {
+        guard host == nil else { return host?.showBeside(url) }
+        if let peer {
+            peer.navigate(to: url)
+            return peer
+        }
+        guard let window else { return nil }
+        // Two lists need more room than one, if the screen has it.
+        if let visible = window.screen?.visibleFrame, window.frame.width < 1500 {
+            var frame = window.frame
+            frame.size.width = min(1500, visible.width)
+            frame.origin.x = max(visible.minX, min(frame.minX, visible.maxX - frame.width))
+            window.setFrame(frame, display: true)
+        }
+        let side = Browser(url: url, beside: self)
+        peer = side
+        side.root.translatesAutoresizingMaskIntoConstraints = true
+        duo.addSubview(side.root)
+        side.root.nextResponder = side
+        side.nextResponder = duo
+        setLeftHeader(shown: true)
+        focusLine.isHidden = true
+        duoLayout.ratio = 0.5
+        duoLayout.layout(duo)
+        responderWatch = window.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.responderChanged() }
+        }
+        window.makeFirstResponder(side.list.focusView)
+        responderChanged()
+        updateTitle()
+        return side
+    }
+
+    @objc func closeSide(_ sender: Any?) { (host ?? self).closeSide(fromMenu: false) }
+
+    /// ⌘W on the right side closes that side, not the whole window.
+    @objc func performClose(_ sender: Any?) {
+        if host != nil { closeSide(sender) } else { window?.performClose(sender) }
+    }
+
+    private func closeSide(fromMenu: Bool) {
+        guard let side = peer else { return }
+        closeCompare()
+        responderWatch = nil
+        let url = side.folder
+        side.retire()
+        side.root.removeFromSuperview()
+        peer = nil
+        peerHasFocus = false
+        focusLine.isHidden = true
+        setLeftHeader(shown: false)
+        duoLayout.layout(duo)
+        layoutPanes()
+        window?.makeFirstResponder(list.focusView)
+        sidebar.highlight(folder)
+        updateTitle()
+        // It was a tab before it moved in, so it goes back to being one.
+        if fromMenu, peerFromTab, let url { (NSApp.delegate as? AppDelegate)?.openTab(url, beside: self, focus: false) }
+        peerFromTab = false
+    }
+
+    private func responderChanged() {
+        guard let peer, let view = window?.firstResponder as? NSView else { return }
+        if view.isDescendant(of: peer.root) { peerHasFocus = true }
+        else if view.isDescendant(of: pane), !view.isDescendant(of: sidebar.scroll) { peerHasFocus = false }
+        else { return }   // the sidebar and toolbar work for whichever side you were on
+        focusLine.isHidden = peerHasFocus
+        peer.focusLine.isHidden = !peerHasFocus
+        sidebar.highlight(focused.folder)
+    }
+
+    fileprivate func updateTitle() {
+        guard host == nil, let window, let folder else { return }
+        let name = FileManager.default.displayName(atPath: folder.path)
+        window.title = peer?.folder.map { "\(name) | \(FileManager.default.displayName(atPath: $0.path))" } ?? name
+    }
+
+    /// The drive this is about to eject: anything showing it goes home first, so nothing here holds it open.
+    func leave(_ drive: URL) {
+        guard let folder, folder.path == drive.path || folder.path.hasPrefix(drive.path + "/") else {
+            if let session = compareSession, [session.left, session.right].contains(where: { $0.path.hasPrefix(drive.path + "/") }) { closeCompare() }
+            return
+        }
+        (host ?? self).closeCompare()
+        navigate(to: Home.url)
+    }
+
+    /// File ▸ Eject (⌘E): the selected drive, or the one you're looking at.
+    private var driveToEject: URL? {
+        if let chosen = list.selectedItems.first, list.selectedItems.count == 1, chosen.isFolder, let drive = Eject.drive(for: chosen.url), drive.path == chosen.url.path { return drive }
+        return folder.flatMap(Eject.drive(for:))
+    }
+
+    @objc func ejectDrive(_ sender: Any?) {
+        if let drive = driveToEject { Eject.run(drive) }
+    }
+
+    @objc func openBeside(_ sender: Any?) {
+        guard let url = list.selectedItems.first(where: \.isFolder)?.url else { return }
+        if let host {
+            host.navigate(to: url)
+        } else {
+            showBeside(url)
+        }
+    }
+
+    // MARK: Compare
+
+    @objc func compareFolders(_ sender: Any?) {
+        let main = host ?? self
+        // Two folders picked in a list: those two.
+        let chosen = list.selectedItems
+        if chosen.count == 2, chosen.allSatisfy(\.isFolder) {
+            main.compare(chosen[0].url, chosen[1].url)
+            return
+        }
+        if main.peer == nil { main.openSide() }
+        guard let left = main.folder, let right = main.peer?.folder else { return }
+        main.compare(left, right)
+    }
+
+    private func compare(_ left: URL, _ right: URL) {
+        let a = left.canonicalPath, b = right.canonicalPath
+        if a == b {
+            showError("Both sides show the same folder. Open the other folder on the right, then choose Compare again.")
+            return
+        }
+        if a.hasPrefix(b + "/") || b.hasPrefix(a + "/") {
+            showError("One of these folders is inside the other, so they can't be compared. Pick two separate folders.")
+            return
+        }
+        closeCompare()
+        if folder?.canonicalPath != a { navigate(to: left) }
+        if peer == nil { showBeside(right) } else if peer?.folder?.canonicalPath != b { peer?.navigate(to: right) }
+        compareBar.isHidden = false
+        compareBarHeight.constant = CompareBar.height
+        let session = CompareSession(owner: self, left: left, right: right, bar: compareBar)
+        compareSession = session
+        session.start()
+    }
+
+    func closeCompare() {
+        guard host == nil, let session = compareSession else { return }
+        session.close()
+        compareSession = nil
+        compareBar.isHidden = true
+        compareBarHeight.constant = 0
+        compareChanged()
+    }
+
+    /// New answers: both lists show them, in their Compare column.
+    func compareChanged() {
+        for browser in [self, peer].compactMap({ $0 }) {
+            browser.list.compareMark = compareSession.map { session in { [weak session] in session?.mark($0) } }
+            browser.list.redrawVisible()
+        }
+    }
+
+    func compareDetails() { compareSession?.showDetails() }
+
+    func compareCopied() {
+        reload()
+        peer?.reload()
+    }
+
+    /// From the Details window: show an item in both lists, where it exists.
+    func compareReveal(left: URL?, right: URL?) {
+        if let left { navigate(to: left.deletingLastPathComponent(), select: [left]) }
+        if let right { peer?.navigate(to: right.deletingLastPathComponent(), select: [right]) }
+        window?.makeKeyAndOrderFront(nil)
     }
 
     private func popup(_ options: [(String, String)], tag: Int) -> NSPopUpButton {
@@ -208,32 +541,34 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         let total = split.bounds.width, height = split.bounds.height, gap = split.dividerThickness
         let s = Settings.shared
         let demo = ProcessInfo.processInfo.environment["ELX_DEMO"] != nil   // website screenshots: default widths
-        var side = demo ? 220 : min(max(s.sidebarWidth, Self.sidebarMin), Self.sidebarMax)
+        var side = host != nil ? 0 : demo ? 220 : min(max(s.sidebarWidth, Self.sidebarMin), Self.sidebarMax)
         var pane: CGFloat = 0
         if !preview.isHidden {
             pane = s.previewWidth > 0 && !demo ? s.previewWidth : total * 0.3
             pane = min(max(pane, Self.previewMin), max(Self.previewMin, total * Self.previewMaxShare))
         }
-        let gaps = gap * (preview.isHidden ? 1 : 2)
+        let sideGap = host == nil ? gap : 0
+        let gaps = sideGap + (preview.isHidden ? 0 : gap)
         var listWidth = total - side - pane - gaps
         if listWidth < Self.listMin, !preview.isHidden {
             let give = min(Self.listMin - listWidth, pane - Self.previewMin)
             pane -= give; listWidth += give
         }
-        if listWidth < Self.listMin {
+        if listWidth < Self.listMin, host == nil {
             let give = min(Self.listMin - listWidth, side - Self.sidebarMin)
             side -= give; listWidth += give
         }
         listWidth = max(0, listWidth)
         sidebar.scroll.frame = NSRect(x: 0, y: 0, width: side, height: height)
-        list.scroll.frame = NSRect(x: side + gap, y: 0, width: listWidth, height: height)
-        preview.frame = NSRect(x: side + gap + listWidth + gap, y: 0, width: pane, height: height)
+        list.scroll.frame = NSRect(x: side + sideGap, y: 0, width: listWidth, height: height)
+        preview.frame = NSRect(x: side + sideGap + listWidth + gap, y: 0, width: pane, height: height)
+        duoLayout.layout(duo)   // the sidebar counts towards the left side
         list.fitColumns()
         split.needsDisplay = true   // repaint the dividers where they now are (none left behind)
     }
 
     /// No divider line beside the list while the preview is closed.
-    func splitView(_ splitView: NSSplitView, shouldHideDividerAt index: Int) -> Bool { index == 1 && preview.isHidden }
+    func splitView(_ splitView: NSSplitView, shouldHideDividerAt index: Int) -> Bool { index == 1 ? preview.isHidden : host != nil }
 
     /// Divider drag limits: sidebar 150–420, list at least 260, preview from 160 up to 60% of the window.
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposed: CGFloat, ofSubviewAt index: Int) -> CGFloat {
@@ -270,24 +605,34 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         static let delete = NSToolbarItem.Identifier("delete"), view = NSToolbarItem.Identifier("view")
         static let preview = NSToolbarItem.Identifier("preview"), hidden = NSToolbarItem.Identifier("hidden")
         static let terminal = NSToolbarItem.Identifier("terminal")
+        static let sideBySide = NSToolbarItem.Identifier("sideBySide"), compare = NSToolbarItem.Identifier("compare")
+        static let swipe = NSToolbarItem.Identifier("swipeSort")
     }
 
     private func buildToolbar() {
-        let toolbar = NSToolbar(identifier: "ElxplorerToolbar")
+        let toolbar = NSToolbar(identifier: "ElxplorerToolbar2")
         toolbar.delegate = self
         toolbar.allowsUserCustomization = true   // right-click the toolbar to add or remove buttons
         toolbar.autosavesConfiguration = true
         toolbar.displayMode = .iconOnly
         window?.toolbar = toolbar
+        // Toolbars saved before Sort Files existed get the button once; after that, it's yours to remove.
+        if !UserDefaults.standard.bool(forKey: "toolbarAddedSwipe") {
+            UserDefaults.standard.set(true, forKey: "toolbarAddedSwipe")
+            if !toolbar.items.contains(where: { $0.itemIdentifier == Item.swipe }) {
+                let after = toolbar.items.firstIndex { $0.itemIdentifier == Item.compare } ?? toolbar.items.firstIndex { $0.itemIdentifier == Item.preview }
+                toolbar.insertItem(withItemIdentifier: Item.swipe, at: after.map { $0 + 1 } ?? toolbar.items.count)
+            }
+        }
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Item.back, Item.forward, Item.up, Item.refresh, Item.address, Item.preview, Item.search]
+        [Item.back, Item.forward, Item.up, Item.refresh, Item.address, Item.sideBySide, Item.compare, Item.swipe, Item.preview, Item.search]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [Item.back, Item.forward, Item.up, Item.refresh, Item.address, Item.search, Item.newFolder, Item.cut, Item.copy,
-         Item.paste, Item.delete, Item.view, Item.preview, Item.hidden, Item.terminal, .space, .flexibleSpace]
+         Item.paste, Item.delete, Item.view, Item.preview, Item.hidden, Item.terminal, Item.sideBySide, Item.compare, Item.swipe, .space, .flexibleSpace]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
@@ -316,6 +661,9 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         case Item.preview: return button("Preview Pane", "sidebar.right", #selector(togglePreviewPane(_:)))
         case Item.hidden: return button("Hidden Files", "eye", #selector(toggleHidden(_:)))
         case Item.terminal: return button("Open in Terminal", "terminal", #selector(openTerminal(_:)))
+        case Item.sideBySide: return button("Side by Side", "rectangle.split.2x1", #selector(toggleSideBySide(_:)))
+        case Item.compare: return button("Compare Folders", "arrow.left.arrow.right", #selector(compareFolders(_:)))
+        case Item.swipe: return button("Sort Files (swipe to keep or trash)", "rectangle.stack", #selector(swipeSort(_:)))
         case Item.address:
             let item = NSToolbarItem(itemIdentifier: id)
             item.label = "Address"
@@ -362,10 +710,17 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         endSearch()
         folder = url
         let name = FileManager.default.displayName(atPath: url.path)
-        window?.title = name
-        window?.representedURL = url
+        if let host {
+            host.updateTitle()
+            host.sidebar.highlight(url)
+        } else {
+            window?.representedURL = url
+            updateTitle()
+            sidebar.highlight(url)
+        }
         address.show(url)
-        sidebar.highlight(url)
+        paneAddress.show(url)
+        paneSearch.placeholderString = "Search \(name)"
         searchField.placeholderString = "Search \(name)"
         watcher = FolderWatcher(url) { [weak self] in self?.reload() }
         pendingSelection = select
@@ -435,7 +790,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         default:
             rows = sorted.map(Row.item)
         }
-        list.setRows(rows, searching: searching)
+        list.setRows(shortcutRows() + rows, searching: searching)
         if !pendingSelection.isEmpty {
             list.select(pendingSelection)
             pendingSelection = []
@@ -448,13 +803,33 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         updatePreview()
     }
 
-    /// The pane shows when asked for (View ▸ Preview Pane), or by itself while a picture/video is selected.
+    /// "~" goes to your home folder and ".." up one folder, at the top of every listing.
+    private func shortcutRows() -> [Row] {
+        guard Settings.shared.showParentRows, !searching, let folder else { return [] }
+        var rows: [Row] = []
+        if folder.canonicalPath != Home.url.canonicalPath { rows.append(.item(FileItem(shortcut: "~", to: Home.url))) }
+        let parent = folder.deletingLastPathComponent()
+        if folder.path != "/", DiskAccess.covers(parent) { rows.append(.item(FileItem(shortcut: "..", to: parent))) }
+        return rows
+    }
+
+    /// The selection in the order it was made, so the newest goes on top of the pile.
+    private var chosenItems: [FileItem] {
+        let byURL = Dictionary(list.selectedItems.map { ($0.url, $0) }, uniquingKeysWith: { a, _ in a })
+        return selectionOrder.compactMap { byURL[$0] }
+    }
+
+    private func opensByItself(for chosen: [FileItem]) -> Bool {
+        Settings.shared.autoPreviewMedia && chosen.contains(where: \.isPreviewable)
+    }
+
+    /// The pane shows when asked for (View ▸ Preview Pane), or by itself while a picture/video is selected,
+    /// unless you closed it. While it's away, the tab on the right edge brings it back.
     private func updatePreview() {
         let s = Settings.shared
-        // In the order they were selected, so the newest goes on top of the pile.
-        let byURL = Dictionary(list.selectedItems.map { ($0.url, $0) }, uniquingKeysWith: { a, _ in a })
-        let chosen = selectionOrder.compactMap { byURL[$0] }
-        let wanted = s.showPreview || (s.autoPreviewMedia && !chosen.isEmpty && chosen.contains(where: \.isPreviewable))
+        let chosen = chosenItems
+        let wanted = !s.previewClosed && (s.showPreview || opensByItself(for: chosen))
+        previewOpener.isHidden = wanted
         if wanted && preview.isHidden {
             preview.isHidden = false
             layoutPanes()
@@ -466,8 +841,10 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     private func settingsChanged() {
-        menuBar.isHidden = !Settings.shared.showMenuBar
-        menuBarHeight.constant = Settings.shared.showMenuBar ? 26 : 0
+        if host == nil {
+            menuBar.isHidden = !Settings.shared.showMenuBar
+            menuBarHeight.constant = Settings.shared.showMenuBar ? 26 : 0
+        }
         if shownHidden != Settings.shared.showHidden { reload() }
         if list.scroll.documentView !== list.focusView { list.applyViewMode() }
         list.applySort()
@@ -495,7 +872,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         FolderSizes.shared.forget(items.filter(\.isFolder).map(\.url))
         reload()
     }
-    @objc func editAddress(_ sender: Any?) { address.edit() }
+    @objc func editAddress(_ sender: Any?) { (host == nil && peer != nil ? paneAddress : address).edit() }
     @objc func goHome(_ sender: Any?) { navigate(to: Home.url) }
     @objc func goDesktop(_ sender: Any?) { navigate(to: Home.url.appendingPathComponent("Desktop")) }
     @objc func goDownloads(_ sender: Any?) { navigate(to: Home.url.appendingPathComponent("Downloads")) }
@@ -505,6 +882,10 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     // MARK: FileListHost
 
     func open(_ chosen: [FileItem]) {
+        if let shortcut = chosen.first(where: \.isShortcut) {
+            if shortcut.name == ".." { goUp(nil) } else { navigate(to: shortcut.url) }
+            return
+        }
         let folders = chosen.filter(\.isFolder)
         let files = chosen.filter { !$0.isFolder }
         for file in files { NSWorkspace.shared.open(file.url) }
@@ -541,9 +922,9 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
 
     func drop(_ urls: [URL], into target: URL?, copy: Bool) {
         guard let destination = target ?? folder else { return }
-        // Dragged out and dropped back where they already are: nothing to do.
-        if !copy, urls.allSatisfy({ $0.deletingLastPathComponent().canonicalPath == destination.canonicalPath }) { return }
-        perform(copy ? "Copying" : "Moving", urls.count) { try FileOps.paste(urls, into: destination, move: !copy) }
+        // Dragged out and dropped back where they already are: nothing to do, and no stray duplicates.
+        let urls = urls.filter { $0.deletingLastPathComponent().canonicalPath != destination.canonicalPath }
+        if !urls.isEmpty { transfer(urls, into: destination, move: !copy) }
     }
 
     func trash(permanently: Bool) {
@@ -591,7 +972,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         guard let destination else { return }
         let (urls, cut) = Clipboard.contents
         guard !urls.isEmpty else { return }
-        perform(cut ? "Moving" : "Copying", urls.count) { try FileOps.paste(urls, into: destination, move: cut) }
+        transfer(urls, into: destination, move: cut)
         if cut { Clipboard.pasted() }
     }
 
@@ -634,7 +1015,21 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     @objc func compress(_ sender: Any?) {
         let urls = selection
         guard !urls.isEmpty else { return }
-        perform("Compressing", urls.count) { [try FileOps.zip(urls)] }
+        do {
+            Transfers.start(try Transfer.zipping(urls)) { [weak self] result in
+                if !result.errors.isEmpty { self?.showError(result.errors.joined(separator: "\n")) }
+                self?.pendingSelection = Set(result.made)
+                self?.reload()
+            }
+        } catch { showError(error.localizedDescription) }
+    }
+
+    /// Go through this folder's files one card at a time: keep or send to the Trash.
+    @objc func swipeSort(_ sender: Any?) {
+        guard let folder else { return }
+        let files = list.items.filter { !$0.isFolder }
+        guard !files.isEmpty else { return showError("There are no files in this folder to sort (folders are skipped).") }
+        SwipeSorter.start(folder: folder, files: files) { [weak self] in self?.reload() }
     }
 
     @objc func openTerminal(_ sender: Any?) {
@@ -664,6 +1059,11 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     /// The escape hatch: the same files in Finder (asked for by name, so it works even when Elxplorer is the default).
+    @objc func uninstallApp(_ sender: Any?) {
+        guard let app = selection.first(where: { $0.pathExtension.lowercased() == "app" }) else { return }
+        Uninstaller.show(uninstalling: app)
+    }
+
     @objc func showInFinder(_ sender: Any?) {
         let targets = selection.isEmpty ? [folder].compactMap { $0 } : selection
         let list = targets.map { "POSIX file \"\($0.path.replacingOccurrences(of: "\"", with: "\\\""))\"" }.joined(separator: ", ")
@@ -719,19 +1119,38 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         if list.isGrid { list.grid.selectAll(sender) } else { list.table.selectAll(sender) }
     }
 
-    @objc func find(_ sender: Any?) { window?.makeFirstResponder(searchField) }
+    @objc func find(_ sender: Any?) { window?.makeFirstResponder(host == nil && peer != nil ? paneSearch : searchField) }
 
     // View options
     @objc func showDetails(_ sender: Any?) { Settings.shared.viewMode = "details" }
     @objc func showIcons(_ sender: Any?) { Settings.shared.viewMode = "icons" }
     @objc func toggleView(_ sender: Any?) { Settings.shared.viewMode = list.isGrid ? "details" : "icons" }
-    @objc func togglePreviewPane(_ sender: Any?) { Settings.shared.showPreview.toggle() }
-    @objc func toggleAutoPreview(_ sender: Any?) { Settings.shared.autoPreviewMedia.toggle() }
+    @objc func togglePreviewPane(_ sender: Any?) { preview.isHidden ? openPreview() : closePreview() }
+
+    private func openPreview() {
+        let s = Settings.shared
+        // Opened by hand with nothing it would open for by itself: it has to stay open to mean anything.
+        if !opensByItself(for: chosenItems) { s.showPreview = true }
+        s.previewClosed = false
+    }
+
+    private func closePreview() {
+        let s = Settings.shared
+        s.showPreview = false
+        s.previewClosed = true
+    }
+
+    @objc func toggleAutoPreview(_ sender: Any?) {
+        let s = Settings.shared
+        s.autoPreviewMedia.toggle()
+        if s.autoPreviewMedia { s.previewClosed = false }   // turning it on is asking for the pane
+    }
     @objc func toggleMenuBar(_ sender: Any?) { Settings.shared.showMenuBar.toggle() }
     @objc func toggleHidden(_ sender: Any?) { Settings.shared.showHidden.toggle() }
     @objc func toggleExtensions(_ sender: Any?) { Settings.shared.showExtensions.toggle() }
     @objc func toggleFoldersFirst(_ sender: Any?) { Settings.shared.foldersFirst.toggle() }
     @objc func toggleFolderSizes(_ sender: Any?) { Settings.shared.folderSizes.toggle() }
+    @objc func toggleParentRows(_ sender: Any?) { Settings.shared.showParentRows.toggle() }
     @objc func groupNone(_ sender: Any?) { Settings.shared.groupBy = "none" }
     @objc func groupByType(_ sender: Any?) { Settings.shared.groupBy = "type" }
     @objc func groupByDate(_ sender: Any?) { Settings.shared.groupBy = "date" }
@@ -744,6 +1163,11 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         let s = Settings.shared
         switch menuItem.action {
+        case #selector(ejectDrive(_:)):
+            guard let drive = driveToEject else { menuItem.title = "Eject"; return false }
+            menuItem.title = "Eject “\(FileManager.default.displayName(atPath: drive.path))”"
+        case #selector(toggleParentRows(_:)): menuItem.state = s.showParentRows ? .on : .off
+        case #selector(toggleSideBySide(_:)): menuItem.state = (host ?? self).peer != nil ? .on : .off
         case #selector(goBack(_:)): return !history.isEmpty
         case #selector(goForward(_:)): return !future.isEmpty
         case #selector(goUp(_:)): return folder.map { $0.path != "/" } ?? false
@@ -756,7 +1180,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
             return !searching
         case #selector(showDetails(_:)): menuItem.state = list.isGrid ? .off : .on
         case #selector(showIcons(_:)): menuItem.state = list.isGrid ? .on : .off
-        case #selector(togglePreviewPane(_:)): menuItem.state = s.showPreview ? .on : .off
+        case #selector(togglePreviewPane(_:)): menuItem.state = preview.isHidden ? .off : .on
         case #selector(toggleAutoPreview(_:)): menuItem.state = s.autoPreviewMedia ? .on : .off
         case #selector(toggleMenuBar(_:)): menuItem.state = s.showMenuBar ? .on : .off
         case #selector(toggleHidden(_:)): menuItem.state = s.showHidden ? .on : .off
@@ -796,9 +1220,11 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
 
         if chosen.isEmpty {
             submenu("View", [("Details", #selector(showDetails(_:)), nil), ("Large icons", #selector(showIcons(_:)), nil)])
-            submenu("Sort by", FileList.columns.filter { $0.id != "tags" && ($0.id != "folder" || searching) }.map { ($0.title, #selector(sortBy(_:)), $0.id) })
+            submenu("Sort by", FileList.columns.filter { $0.id != "tags" && $0.id != "compare" && ($0.id != "folder" || searching) }.map { ($0.title, #selector(sortBy(_:)), $0.id) })
             submenu("Group by", [("None", #selector(groupNone(_:)), nil), ("Type", #selector(groupByType(_:)), nil), ("Date modified", #selector(groupByDate(_:)), nil)])
             _ = add("Refresh", #selector(refresh(_:)), key: "r")
+            if (host ?? self).peer != nil { _ = add("Compare with the Other Side", #selector(compareFolders(_:))) }
+            if let drive = driveToEject { _ = add("Eject “\(FileManager.default.displayName(atPath: drive.path))”", #selector(ejectDrive(_:))) }
             menu.addItem(.separator())
             _ = add("Paste", #selector(paste(_:)), key: "v")
             menu.addItem(.separator())
@@ -806,6 +1232,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
                             ("Markdown Document", #selector(newMarkdown(_:)), nil), ("Rich Text Document", #selector(newRichText(_:)), nil),
                             ("Web Page", #selector(newHTML(_:)), nil)])
             menu.addItem(.separator())
+            _ = add("Sort Files by Swiping…", #selector(swipeSort(_:)))
             _ = add("Open in Terminal", #selector(openTerminal(_:)))
             _ = add("Copy Path", #selector(copyPath(_:)))
             _ = add("Pin to Quick access", #selector(pinFolder(_:)))
@@ -816,7 +1243,11 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
 
         let open = add("Open", #selector(openSelection(_:)))
         open.attributedTitle = NSAttributedString(string: "Open", attributes: [.font: NSFont.boldSystemFont(ofSize: 13)])
-        if chosen.contains(where: \.isFolder) { _ = add("Open in New Tab", #selector(openInNewTab(_:))) }
+        if chosen.contains(where: \.isFolder) {
+            _ = add("Open in New Tab", #selector(openInNewTab(_:)))
+            _ = add(host != nil ? "Open on the Left" : peer != nil ? "Open on the Right" : "Open Side by Side", #selector(openBeside(_:)))
+        }
+        if chosen.count == 2, chosen.allSatisfy(\.isFolder) { _ = add("Compare These Folders", #selector(compareFolders(_:))) }
         if chosen.count == 1, let file = chosen.first, !file.isFolder {
             let apps = NSWorkspace.shared.urlsForApplications(toOpen: file.url).prefix(12)
             let parent = menu.addItem(withTitle: "Open With", action: nil, keyEquivalent: "")
@@ -867,6 +1298,10 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
             _ = add("Pin to Quick access", #selector(pinFolder(_:)))
             _ = add("Open in Terminal", #selector(openTerminal(_:)))
         }
+        if let drive = driveToEject, chosen.count == 1, chosen[0].url.path == drive.path { _ = add("Eject", #selector(ejectDrive(_:))) }
+        if !Distribution.appStore, chosen.count == 1, chosen[0].url.pathExtension.lowercased() == "app" {
+            _ = add("Uninstall “\(chosen[0].url.deletingPathExtension().lastPathComponent)”…", #selector(uninstallApp(_:)))
+        }
         _ = add("Open File Location", #selector(openFileLocation(_:)))
         _ = add("Show in Finder", #selector(showInFinder(_:)))
         menu.addItem(.separator())
@@ -877,7 +1312,8 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     // MARK: Search
 
     func controlTextDidChange(_ obj: Notification) {
-        guard obj.object as? NSSearchField === searchField else { return }
+        if obj.object as? NSSearchField === paneSearch { searchField.stringValue = paneSearch.stringValue }
+        else if obj.object as? NSSearchField !== searchField { return }
         searchTimer?.invalidate()
         searchTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.startSearch() }
@@ -931,6 +1367,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
 
     @objc private func closeSearch() {
         searchField.stringValue = ""
+        paneSearch.stringValue = ""
         endSearch()
         rebuild()
         window?.makeFirstResponder(list.focusView)
@@ -943,6 +1380,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         if !keepBar {
             query = SearchQuery()
             searchField.stringValue = ""
+            paneSearch.stringValue = ""
             for case let p as NSPopUpButton in searchBar.arrangedSubviews { p.selectItem(at: 0) }
             showSearchBar(false)
         }
@@ -969,6 +1407,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     func run(_ saved: SavedSearch) {
         navigate(to: URL(fileURLWithPath: saved.root))
         searchField.stringValue = saved.query
+        paneSearch.stringValue = saved.query
         query = SearchQuery(text: saved.query, contents: saved.contents, kind: saved.kind, date: saved.date, size: saved.size)
         let values = [saved.contents ? "contents" : "names", saved.kind, saved.date, saved.size]
         for case let p as NSPopUpButton in searchBar.arrangedSubviews {
@@ -980,6 +1419,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     // MARK: SidebarHost
 
     func sidebarOpen(_ entry: SidebarEntry, newTab: Bool) {
+        if host == nil, peerHasFocus, !newTab, let peer { return peer.sidebarOpen(entry, newTab: false) }   // for the side you're on
         if case .search(let saved) = entry.kind {
             run(saved)
             return
@@ -1006,6 +1446,21 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     // MARK: Work and errors
+
+    /// Copies or moves with the progress window; the list refreshes and selects what arrived.
+    private func transfer(_ urls: [URL], into destination: URL, move: Bool) {
+        do {
+            let plan = try FileOps.plan(urls, into: destination, move: move)
+            guard !plan.isEmpty else { return }
+            let what = plan.count == 1 ? "“\(plan[0].from.lastPathComponent)”" : "\(plan.count) items"
+            let job = Transfer(title: "\(move ? "Moving" : "Copying") \(what) to “\(destination.lastPathComponent)”", plan: plan, move: move)
+            Transfers.start(job) { [weak self] result in
+                if !result.errors.isEmpty { self?.showError(result.errors.prefix(8).joined(separator: "\n")) }
+                self?.pendingSelection = Set(result.made)
+                self?.reload()
+            }
+        } catch { showError(error.localizedDescription) }
+    }
 
     /// Runs a file operation off the main thread, then refreshes and selects what it produced.
     private func perform(_ verb: String, _ count: Int, _ work: @escaping () throws -> [URL]) {

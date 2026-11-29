@@ -47,6 +47,8 @@ enum Details {
 final class PreviewPane: NSView {
     // Pictures and video get their own viewers (sharp, scalable, real playback controls);
     // everything else goes through Quick Look.
+    var onClose: (() -> Void)?
+    private let closeButton = NSButton()
     private let stage = NSView()
     private let preview = QLPreviewView(frame: .zero, style: .normal)!
     private let picture = NSImageView()
@@ -56,7 +58,25 @@ final class PreviewPane: NSView {
     private let model = SCNView()
     private let modelHint = NSTextField(labelWithString: "Drag to turn · Scroll to zoom · ⌥-drag to move")
     private let pile = PhotoPile()
+    private let gallery = SelectionGrid()
+    private let archive = ArchiveBrowser()
     private var pictureJob = 0
+    private var pictureCache: [URL: NSImage] = [:]
+    // Several items selected: the pile, a grid of all of them, or a carousel showing one at a time in its real viewer.
+    private let modeBar = NSStackView()
+    private let modes = NSSegmentedControl()
+    private let previous = NSButton()
+    private let next = NSButton()
+    private let counter = NSTextField(labelWithString: "")
+    private var modeBarHeight: NSLayoutConstraint!
+    private var stageNormal: NSLayoutConstraint!
+    private var stageTall: NSLayoutConstraint!
+    private var many: [FileItem] = []     // in the order they were selected
+    private var current = 0
+    private var eventMonitor: Any?
+    private var swipeX: CGFloat = 0, swipeY: CGFloat = 0
+    private var swiped = false, lastNotch = Date.distantPast
+    private static let modeIDs = ["pile", "grid", "carousel"]
     private let info = NSStackView()
     private var sizeJob: Thread?
     private var shown: URL?
@@ -83,7 +103,7 @@ final class PreviewPane: NSView {
         picture.imageScaling = .scaleProportionallyDown
         picture.animates = true   // GIFs play
         // An image view wants to be as big as its image; here it should just fit whatever room the pane has.
-        for v in [picture, preview, player, pdf, textScroll, model, pile] as [NSView] {
+        for v in [picture, preview, player, pdf, textScroll, model, pile, gallery, archive] as [NSView] {
             for axis in [NSLayoutConstraint.Orientation.horizontal, .vertical] {
                 v.setContentCompressionResistancePriority(.init(1), for: axis)
                 v.setContentHuggingPriority(.init(1), for: axis)
@@ -115,7 +135,7 @@ final class PreviewPane: NSView {
         model.addSubview(modelHint)
         NSLayoutConstraint.activate([modelHint.centerXAnchor.constraint(equalTo: model.centerXAnchor),
                                      modelHint.bottomAnchor.constraint(equalTo: model.bottomAnchor, constant: -6)])
-        for v in [preview, picture, player, pdf, textScroll, model, pile] as [NSView] {
+        for v in [preview, picture, player, pdf, textScroll, model, pile, gallery, archive] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             stage.addSubview(v)
             NSLayoutConstraint.activate([v.topAnchor.constraint(equalTo: stage.topAnchor, constant: 8),
@@ -123,30 +143,246 @@ final class PreviewPane: NSView {
                                          v.leadingAnchor.constraint(equalTo: stage.leadingAnchor, constant: 8),
                                          v.trailingAnchor.constraint(equalTo: stage.trailingAnchor, constant: -8)])
         }
-        for v in [stage, infoScroll] as [NSView] {
+        stage.wantsLayer = true
+        gallery.isHidden = true
+        gallery.onPick = { [weak self] index in self?.openInCarousel(index) }
+        buildModeBar()
+        for v in [modeBar, stage, infoScroll] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
+        modeBarHeight = modeBar.heightAnchor.constraint(equalToConstant: 0)
+        stageNormal = stage.heightAnchor.constraint(equalTo: heightAnchor, multiplier: 0.6)
+        stageTall = stage.heightAnchor.constraint(equalTo: heightAnchor, multiplier: 0.8)   // the grid needs the room
         NSLayoutConstraint.activate([
-            stage.topAnchor.constraint(equalTo: topAnchor), stage.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stage.trailingAnchor.constraint(equalTo: trailingAnchor), stage.heightAnchor.constraint(equalTo: heightAnchor, multiplier: 0.6),
+            modeBar.topAnchor.constraint(equalTo: topAnchor), modeBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            modeBar.trailingAnchor.constraint(equalTo: trailingAnchor), modeBarHeight, stageNormal,
+            stage.topAnchor.constraint(equalTo: modeBar.bottomAnchor), stage.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stage.trailingAnchor.constraint(equalTo: trailingAnchor),
             infoScroll.topAnchor.constraint(equalTo: stage.bottomAnchor), infoScroll.leadingAnchor.constraint(equalTo: leadingAnchor),
             infoScroll.trailingAnchor.constraint(equalTo: trailingAnchor), infoScroll.bottomAnchor.constraint(equalTo: bottomAnchor),
             holder.widthAnchor.constraint(equalTo: infoScroll.contentView.widthAnchor),
             holder.topAnchor.constraint(equalTo: infoScroll.contentView.topAnchor),
         ])
+        closeButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Close Preview")?
+            .withSymbolConfiguration(.init(pointSize: 15, weight: .regular))
+        closeButton.isBordered = false
+        closeButton.toolTip = "Close Preview"
+        closeButton.target = self
+        closeButton.action = #selector(closePressed)
+        closeButton.wantsLayer = true   // stays above the viewers, which draw in layers of their own
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(closeButton)
+        NSLayoutConstraint.activate([closeButton.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+                                     closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6)])
     }
+
+    @objc private func closePressed() { onClose?() }
 
     required init?(coder: NSCoder) { fatalError() }
 
     /// `items` in the order they were selected; with several, the most recent ends up on top of the pile.
     func show(_ items: [FileItem]) {
-        guard items.count == 1, let item = items.first else {
+        if items.count > 1 { return showMany(items) }
+        many = []
+        setModeBar(visible: false)
+        guard let item = items.first else {
             shown = nil
             display(nil)
-            if items.count > 1 { showPile(items) } else { fill([], title: nil) }
+            fill([], title: nil)
             return
         }
+        showOne(item)
+    }
+
+    // MARK: Several selected
+
+    private func buildModeBar() {
+        modes.segmentCount = 3
+        modes.trackingMode = .selectOne
+        modes.controlSize = .small
+        for (i, (symbol, label)) in [("square.stack", "Pile"), ("square.grid.2x2", "Grid"), ("rectangle.split.3x1", "Carousel")].enumerated() {
+            modes.setImage(NSImage(systemSymbolName: symbol, accessibilityDescription: label), forSegment: i)
+            modes.setToolTip(label, forSegment: i)
+            modes.setWidth(30, forSegment: i)
+        }
+        modes.target = self
+        modes.action = #selector(modeChanged)
+        for (button, symbol, label, action) in [(previous, "chevron.left", "Previous", #selector(goPrevious)), (next, "chevron.right", "Next", #selector(goNext))] {
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+            button.isBordered = false
+            button.toolTip = label
+            button.target = self
+            button.action = action
+            button.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        }
+        counter.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        counter.textColor = .secondaryLabelColor
+        let spring = NSView()
+        spring.setContentHuggingPriority(.init(1), for: .horizontal)
+        modeBar.setViews([modes, spring, previous, counter, next], in: .leading)
+        modeBar.orientation = .horizontal
+        modeBar.spacing = 4
+        modeBar.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 30)   // the close button sits at the end
+        modeBar.isHidden = true
+    }
+
+    private func setModeBar(visible: Bool) {
+        modeBar.isHidden = !visible
+        modeBarHeight.constant = visible ? 30 : 0
+        if !visible { setEventsWatched(false); setStage(tall: false) }
+    }
+
+    private func setStage(tall: Bool) {
+        guard stageTall.isActive != tall else { return }
+        stageNormal.isActive = false
+        stageTall.isActive = false
+        (tall ? stageTall : stageNormal)?.isActive = true
+    }
+
+    private func showMany(_ items: [FileItem]) {
+        let before = many.map(\.url), urls = items.map(\.url)
+        if urls != before {
+            let viewing = many.indices.contains(current) ? many[current].url : nil
+            // Something newly selected comes to the front, as on the pile; otherwise stay on what you're looking at.
+            if let added = urls.lastIndex(where: { !before.contains($0) }), !before.isEmpty { current = added }
+            else if let viewing, let same = urls.firstIndex(of: viewing) { current = same }
+            else { current = urls.count - 1 }
+        }
+        many = items
+        setModeBar(visible: true)
+        render()
+    }
+
+    private func render() {
+        let mode = Settings.shared.multiPreview
+        modes.selectedSegment = Self.modeIDs.firstIndex(of: mode) ?? 0
+        let carousel = mode == "carousel"
+        for v in [previous, counter, next] as [NSView] { v.isHidden = !carousel }
+        setEventsWatched(carousel)
+        setStage(tall: mode == "grid")
+        if carousel {
+            guard many.indices.contains(current) else { return }
+            counter.stringValue = "\(current + 1) of \(many.count)"
+            showOne(many[current])
+            return
+        }
+        shown = nil
+        display(nil)
+        if mode == "grid" {
+            gallery.isHidden = false
+            gallery.show(many)
+            fillSummary(many)
+        } else {
+            showPile(many)
+        }
+    }
+
+    @objc private func modeChanged() {
+        Settings.shared.multiPreview = Self.modeIDs[max(0, modes.selectedSegment)]
+        render()
+    }
+
+    private func openInCarousel(_ index: Int) {
+        current = index
+        Settings.shared.multiPreview = "carousel"
+        render()
+    }
+
+    @objc private func goPrevious() { move(-1) }
+    @objc private func goNext() { move(1) }
+
+    /// One step along the carousel, sliding the way your fingers went. It goes round at the ends.
+    private func move(_ step: Int) {
+        guard many.count > 1 else { return }
+        current = (current + step + many.count) % many.count
+        let slide = CATransition()
+        slide.type = .push
+        slide.subtype = step > 0 ? .fromRight : .fromLeft
+        slide.duration = 0.2
+        slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        stage.layer?.add(slide, forKey: "slide")
+        render()
+        preload()
+    }
+
+    /// The pictures either side, so the next one is there the moment it slides in.
+    private func preload() {
+        let near = [-1, 1].map { many[(current + $0 + many.count) % many.count] }.filter { viewer(for: $0) == .picture }
+        pictureCache = pictureCache.filter { url, _ in url == many[current].url || near.contains { $0.url == url } }
+        let longest = pictureSize
+        for item in near where pictureCache[item.url] == nil {
+            let url = item.url
+            DispatchQueue.global(qos: .utility).async {
+                let image = Self.renderPicture(url, longest: longest)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { [weak self] in self?.pictureCache[url] = image }
+                }
+            }
+        }
+    }
+
+    /// Swipes, the mouse wheel and ← → while the carousel is showing.
+    private func setEventsWatched(_ watched: Bool) {
+        if watched, eventMonitor == nil {
+            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
+                MainActor.assumeIsolated {
+                    guard let self, event.window === self.window, !self.isHiddenOrHasHiddenAncestor else { return event }
+                    if event.type == .keyDown { return self.handleKey(event) ? nil : event }
+                    guard self.stage.bounds.contains(self.stage.convert(event.locationInWindow, from: nil)) else { return event }
+                    return self.handleScroll(event) ? nil : event
+                }
+            }
+        } else if !watched, let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { setEventsWatched(false) }
+    }
+
+    /// ← and → step through the carousel while you're in the file list, which has no use for them.
+    func handleKey(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 123 || event.keyCode == 124, window?.firstResponder is FileTable,
+              event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return false }
+        move(event.keyCode == 124 ? 1 : -1)
+        return true
+    }
+
+    func handleScroll(_ event: NSEvent) -> Bool {
+        let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
+        guard event.hasPreciseScrollingDeltas else {
+            // A mouse wheel: each notch is a step. Sideways always; up and down unless the viewer scrolls by itself.
+            let sideways = abs(dx) > abs(dy)
+            guard sideways || [.picture, .video].contains(viewer(for: many.indices.contains(current) ? many[current] : nil)) else { return false }
+            let amount = sideways ? dx : dy
+            guard amount != 0 else { return false }
+            if Date().timeIntervalSince(lastNotch) > 0.12 {
+                lastNotch = Date()
+                move(amount < 0 ? 1 : -1)
+            }
+            return true
+        }
+        // A trackpad: a sideways swipe is one step, however far it goes; the coasting after it is ignored.
+        if !event.momentumPhase.isEmpty { return swiped }
+        if event.phase == .began { swipeX = 0; swipeY = 0; swiped = false }
+        swipeX += dx
+        swipeY += dy
+        guard swiped || abs(swipeX) > abs(swipeY) else { return false }
+        if !swiped, abs(swipeX) > 40 {
+            swiped = true
+            move(swipeX < 0 ? 1 : -1)
+        }
+        return true
+    }
+
+    var carouselPosition: Int { current }
+
+    private func showOne(_ item: FileItem) {
+        setStage(tall: viewer(for: item) == .archive)   // a list of files needs the room
         guard item.url != shown else { return }
         shown = item.url
         display(item)
@@ -164,6 +400,10 @@ final class PreviewPane: NSView {
     private func showPile(_ items: [FileItem]) {
         pile.isHidden = false
         pile.show(items.suffix(7).map(\.url), total: items.count)
+        fillSummary(items)
+    }
+
+    private func fillSummary(_ items: [FileItem]) {
         // "9 JPEG images, 2 QuickTime movies": what's in the selection, most common first.
         let kinds = Dictionary(grouping: items, by: \.kind).map { ($0.key, $0.value.count) }.sorted { $0.1 > $1.1 }
         let summary = kinds.prefix(4).map { "\($0.1) \($0.0)" }.joined(separator: "\n") + (kinds.count > 4 ? "\n…" : "")
@@ -171,11 +411,12 @@ final class PreviewPane: NSView {
         fill([("Selected", "\(items.count) items"), ("Size", Format.size(bytes)), ("Contains", summary)], title: nil)
     }
 
-    private enum Viewer { case quickLook, picture, video, pdf, text, model }
+    private enum Viewer { case quickLook, picture, video, pdf, text, model, archive }
 
     private func viewer(for item: FileItem?) -> Viewer {
         guard let item, !item.isFolder else { return .quickLook }
         if FileItem.modelExtensions.contains(item.url.pathExtension.lowercased()) { return .model }
+        if Archive.extensions.contains(item.url.pathExtension.lowercased()) { return .archive }
         guard let type = item.typeID.flatMap(UTType.init) else { return .quickLook }
         if type.conforms(to: .image) { return .picture }
         if type.conforms(to: .audiovisualContent) { return .video }
@@ -193,7 +434,10 @@ final class PreviewPane: NSView {
         pdf.isHidden = viewer != .pdf
         textScroll.isHidden = viewer != .text
         model.isHidden = viewer != .model
+        archive.isHidden = viewer != .archive
+        archive.show(viewer == .archive ? item?.url : nil)
         pile.isHidden = true
+        gallery.isHidden = true
         preview.previewItem = viewer == .quickLook ? item?.url as NSURL? : nil
         player.player = viewer == .video ? item.map { AVPlayer(url: $0.url) } : nil
         pdf.document = viewer == .pdf ? item.flatMap { PDFDocument(url: $0.url) } : nil
@@ -259,18 +503,13 @@ final class PreviewPane: NSView {
     private func loadPicture(_ url: URL) {
         pictureJob += 1
         let job = pictureJob
-        let longest = 2 * max(bounds.width, 600)
+        if let ready = pictureCache[url] {
+            picture.image = ready
+            return
+        }
+        let longest = pictureSize
         DispatchQueue.global(qos: .userInitiated).async {
-            var image: NSImage?
-            if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-               let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                   kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
-                   kCGImageSourceThumbnailMaxPixelSize: longest] as CFDictionary) {
-                // Animated GIFs keep their frames; everything else uses the downsized copy.
-                image = url.pathExtension.lowercased() == "gif" ? NSImage(contentsOf: url) : NSImage(cgImage: cg, size: .zero)
-            } else {
-                image = NSImage(contentsOf: url)   // SVG, PDF-as-image and other things ImageIO can't read
-            }
+            let image = Self.renderPicture(url, longest: longest)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard self.pictureJob == job else { return }
@@ -278,6 +517,22 @@ final class PreviewPane: NSView {
                 }
             }
         }
+    }
+
+    private var pictureSize: CGFloat { 2 * max(bounds.width, 600) }
+
+    nonisolated private static func renderPicture(_ url: URL, longest: CGFloat) -> NSImage? {
+        var image: NSImage?
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+               kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+               kCGImageSourceThumbnailMaxPixelSize: longest] as CFDictionary) {
+            // Animated GIFs keep their frames; everything else uses the downsized copy.
+            image = url.pathExtension.lowercased() == "gif" ? NSImage(contentsOf: url) : NSImage(cgImage: cg, size: .zero)
+        } else {
+            image = NSImage(contentsOf: url)   // SVG, PDF-as-image and other things ImageIO can't read
+        }
+        return image
     }
 
     /// Folder size is worked out in the background and added when it's ready.
@@ -364,6 +619,101 @@ enum Properties {
             MainActor.assumeIsolated { windows.removeAll { $0 === note.object as? NSWindow } }
         }
         window.makeKeyAndOrderFront(nil)
+    }
+}
+
+/// Everything selected, as thumbnails. Click one to see it large in the carousel.
+@MainActor
+final class SelectionGrid: NSView, NSCollectionViewDataSource, NSCollectionViewDelegate {
+    var onPick: ((Int) -> Void)?
+    private let grid = NSCollectionView()
+    private var items: [FileItem] = []
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        let layout = NSCollectionViewFlowLayout()
+        layout.itemSize = NSSize(width: 100, height: 122)
+        layout.minimumInteritemSpacing = 4
+        layout.minimumLineSpacing = 6
+        grid.collectionViewLayout = layout
+        grid.register(IconItem.self, forItemWithIdentifier: IconItem.id)
+        grid.dataSource = self
+        grid.delegate = self
+        grid.isSelectable = true
+        grid.backgroundColors = [.clear]
+        let scroll = NSScrollView()
+        scroll.documentView = grid
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(scroll)
+        NSLayoutConstraint.activate([scroll.topAnchor.constraint(equalTo: topAnchor), scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
+                                     scroll.leadingAnchor.constraint(equalTo: leadingAnchor), scroll.trailingAnchor.constraint(equalTo: trailingAnchor)])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(_ items: [FileItem]) {
+        guard items.map(\.url) != self.items.map(\.url) else { return }
+        self.items = items
+        grid.reloadData()
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int { items.count }
+
+    func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
+        let tile = collectionView.makeItem(withIdentifier: IconItem.id, for: indexPath) as! IconItem
+        let item = items[indexPath.item]
+        tile.show(title: item.displayName, icon: item.icon, dimmed: false)
+        tile.loadThumbnail(item.url)
+        return tile
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
+        collectionView.deselectItems(at: indexPaths)
+        if let index = indexPaths.first?.item { onPick?(index) }
+    }
+}
+
+/// The tab on the window's right edge while the preview is away: click to open it.
+final class PreviewOpener: NSView {
+    var onOpen: (() -> Void)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        toolTip = "Open Preview"
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Open Preview")
+        let icons = NSStackView(views: ["chevron.left", "sidebar.right"].map { symbol in
+            let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil)!)
+            icon.symbolConfiguration = .init(pointSize: 12, weight: .medium)
+            icon.contentTintColor = .secondaryLabelColor
+            return icon
+        })
+        icons.orientation = .vertical
+        icons.spacing = 7
+        icons.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(icons)
+        NSLayoutConstraint.activate([icons.centerXAnchor.constraint(equalTo: centerXAnchor), icons.centerYAnchor.constraint(equalTo: centerYAnchor),
+                                     widthAnchor.constraint(equalToConstant: 24), heightAnchor.constraint(equalToConstant: 60)])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        // Rounded on the left, flush with the window's edge on the right.
+        let shape = NSBezierPath(roundedRect: NSRect(x: 0.5, y: 0.5, width: bounds.width + 10, height: bounds.height - 1), xRadius: 7, yRadius: 7)
+        NSColor.controlBackgroundColor.setFill()
+        shape.fill()
+        NSColor.separatorColor.setStroke()
+        shape.stroke()
+    }
+
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onOpen?() }
     }
 }
 

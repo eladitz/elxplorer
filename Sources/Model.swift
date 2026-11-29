@@ -21,6 +21,7 @@ final class FileItem: NSObject {
     let typeID: String?
     let isHidden: Bool
     let tags: [String]
+    let isShortcut: Bool       // the "~" and ".." rows: they only take you somewhere, and no file action ever touches them
 
     static let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .fileSizeKey, .contentModificationDateKey,
                                          .creationDateKey, .localizedTypeDescriptionKey, .typeIdentifierKey,
@@ -38,14 +39,30 @@ final class FileItem: NSObject {
         typeID = v?.typeIdentifier
         isHidden = v?.isHidden == true || url.lastPathComponent.hasPrefix(".")
         tags = v?.tagNames ?? []
+        isShortcut = false
+    }
+
+    init(shortcut name: String, to url: URL) {
+        self.url = url
+        self.name = name
+        isFolder = true
+        size = nil
+        modified = nil
+        created = nil
+        kind = ""
+        typeID = nil
+        isHidden = false
+        tags = []
+        isShortcut = true
     }
 
     static let modelExtensions: Set<String> = ["stl", "obj", "3mf", "ply", "usdz", "usd", "usda", "usdc", "dae", "abc", "scn"]
 
-    /// What the preview pane opens for by itself: pictures, video, audio, PDFs, text and code, 3D models.
+    /// What the preview pane opens for by itself: pictures, video, audio, PDFs, text and code, 3D models, archives.
     var isPreviewable: Bool {
         guard !isFolder else { return false }
-        if Self.modelExtensions.contains(url.pathExtension.lowercased()) { return true }
+        let ext = url.pathExtension.lowercased()
+        if Self.modelExtensions.contains(ext) || Archive.extensions.contains(ext) { return true }
         guard let id = typeID, let type = UTType(id) else { return false }
         return [.image, .audiovisualContent, .pdf, .text, .sourceCode, .json, .xml, .propertyList].contains { type.conforms(to: $0) }
     }
@@ -102,6 +119,8 @@ final class Settings {
     var showExtensions: Bool { get { flag("showExtensions", true) } set { set(newValue, "showExtensions") } }
     var foldersFirst: Bool { get { flag("foldersFirst", true) } set { set(newValue, "foldersFirst") } }
     var showPreview: Bool { get { flag("showPreview", false) } set { set(newValue, "showPreview") } }
+    /// You closed the preview pane: it stays closed, even for pictures and other files it would open for.
+    var previewClosed: Bool { get { flag("previewClosed", false) } set { set(newValue, "previewClosed") } }
     /// Open the preview pane by itself when a picture, video or audio file is selected.
     /// The sidebar width you last dragged to.
     var sidebarWidth: CGFloat {
@@ -113,6 +132,9 @@ final class Settings {
         get { CGFloat(d.double(forKey: "previewWidth")) }
         set { d.set(Double(newValue), forKey: "previewWidth") }   // no notification: nothing else redraws
     }
+    /// How several selected items are previewed: "pile", "grid" or "carousel".
+    var multiPreview: String { get { d.string(forKey: "multiPreview") ?? "pile" } set { d.set(newValue, forKey: "multiPreview") } }
+    var showParentRows: Bool { get { flag("showParentRows", true) } set { set(newValue, "showParentRows") } }
     var showMenuBar: Bool { get { flag("showMenuBar", true) } set { set(newValue, "showMenuBar") } }
     var autoPreviewMedia: Bool { get { flag("autoPreviewMedia", true) } set { set(newValue, "autoPreviewMedia") } }
     var sortKey: String { get { d.string(forKey: "sortKey") ?? "name" } set { set(newValue, "sortKey") } }
@@ -277,13 +299,20 @@ final class FolderSizes {
         queue.addOperation(op)
     }
 
-    /// Keep measuring only these folders; drop the rest of the queue.
-    func keepOnly(_ urls: Set<URL>) {
-        for (url, op) in running where !urls.contains(url) {
+    /// Keep measuring only the folders some list still shows; drop the rest of the queue.
+    /// Each list says for itself, since two can be on screen side by side.
+    private var wanted: [ObjectIdentifier: Set<URL>] = [:]
+
+    func keepOnly(_ urls: Set<URL>, for list: AnyObject) {
+        wanted[ObjectIdentifier(list)] = urls
+        let all = wanted.values.reduce(into: Set<URL>()) { $0.formUnion($1) }
+        for (url, op) in running where !all.contains(url) {
             op.cancel()
             running[url] = nil
         }
     }
+
+    func release(_ list: AnyObject) { wanted[ObjectIdentifier(list)] = nil }
 
     /// Refresh: measure these again next time they're shown.
     func forget(_ urls: [URL]) { urls.forEach { known[$0] = nil } }
@@ -330,35 +359,35 @@ enum Clipboard {
 
 enum FileOps {
     /// "name.ext", or Windows' "name - Copy.ext", "name - Copy (2).ext" when taken.
-    static func freeName(for name: String, in folder: URL, copySuffix: Bool) -> URL {
+    static func freeName(for name: String, in folder: URL, copySuffix: Bool, taken: Set<String> = []) -> URL {
         let fm = FileManager.default
         let first = folder.appendingPathComponent(name)
-        if !fm.fileExists(atPath: first.path) { return first }
+        if !fm.fileExists(atPath: first.path), !taken.contains(first.path) { return first }
         let ext = (name as NSString).pathExtension
         let base = (name as NSString).deletingPathExtension
         for n in 1... {
             let label = copySuffix ? (n == 1 ? " - Copy" : " - Copy (\(n))") : " (\(n + 1))"
             let candidate = folder.appendingPathComponent(base + label + (ext.isEmpty ? "" : "." + ext))
-            if !fm.fileExists(atPath: candidate.path) { return candidate }
+            if !fm.fileExists(atPath: candidate.path), !taken.contains(candidate.path) { return candidate }
         }
         fatalError()
     }
 
-    /// Copies or moves files into a folder. Returns where they ended up.
-    static func paste(_ urls: [URL], into folder: URL, move: Bool) throws -> [URL] {
-        let fm = FileManager.default
-        var results: [URL] = []
+    /// Where each file goes when copied or moved into a folder.
+    static func plan(_ urls: [URL], into folder: URL, move: Bool) throws -> [(from: URL, to: URL)] {
+        var plan: [(from: URL, to: URL)] = []
+        var taken: Set<String> = []
         for url in urls {
             let sameFolder = url.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL
-            if move && sameFolder { results.append(url); continue }   // cut and pasted back in place: nothing to do
+            if move && sameFolder { continue }   // cut and pasted back in place: nothing to do
             if folder.standardizedFileURL.path.hasPrefix(url.standardizedFileURL.path + "/") || folder.standardizedFileURL == url.standardizedFileURL {
                 throw FileError("Can't put \(url.lastPathComponent) inside itself.")
             }
-            let target = freeName(for: url.lastPathComponent, in: folder, copySuffix: !move)
-            if move { try fm.moveItem(at: url, to: target) } else { try fm.copyItem(at: url, to: target) }
-            results.append(target)
+            let target = freeName(for: url.lastPathComponent, in: folder, copySuffix: !move, taken: taken)
+            taken.insert(target.path)
+            plan.append((url, target))
         }
-        return results
+        return plan
     }
 
     static func newFolder(in folder: URL) throws -> URL {
@@ -383,26 +412,6 @@ enum FileOps {
         }
         try FileManager.default.moveItem(at: url, to: target)
         return target
-    }
-
-    static func zip(_ urls: [URL]) throws -> URL {
-        guard let first = urls.first else { throw FileError("Nothing to compress.") }
-        let folder = first.deletingLastPathComponent()
-        let name = urls.count == 1 ? first.lastPathComponent + ".zip" : "Archive.zip"
-        let out = freeName(for: name, in: folder, copySuffix: false)
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        p.arguments = urls.count == 1 ? ["-c", "-k", "--sequesterRsrc", "--keepParent", first.path, out.path] : []
-        if urls.count > 1 {
-            // ditto takes one source; zip several items from their folder instead.
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-            p.currentDirectoryURL = folder
-            p.arguments = ["-r", "-y", "-q", out.path] + urls.map(\.lastPathComponent) + ["-x", "*.DS_Store"]
-        }
-        try p.run()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { throw FileError("Compressing failed.") }
-        return out
     }
 }
 

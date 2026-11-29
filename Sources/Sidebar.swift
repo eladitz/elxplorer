@@ -65,7 +65,7 @@ final class Sidebar: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
         outline.floatsGroupRows = false
         outline.dataSource = self
         outline.delegate = self
-        outline.registerForDraggedTypes([.fileURL])
+        outline.registerForDraggedTypes(DropIntent.draggedTypes)
         outline.target = self
         outline.action = #selector(clicked)
         outline.menu = NSMenu()
@@ -241,24 +241,38 @@ final class Sidebar: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
         cell.textField = title
         cell.toolTip = entry.tooltip
         cell.imageView = icon
+        var rowEnd = cell.trailingAnchor
+        if case .volume = entry.kind, let url = entry.url, Eject.drive(for: url) != nil {
+            let eject = NSButton(image: NSImage(systemSymbolName: "eject.fill", accessibilityDescription: "Eject")!, target: self, action: #selector(ejectPressed(_:)))
+            eject.isBordered = false
+            eject.contentTintColor = .secondaryLabelColor
+            eject.toolTip = "Eject \(entry.title)"
+            eject.identifier = .init(url.path)
+            eject.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(eject)
+            NSLayoutConstraint.activate([eject.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6),
+                                         eject.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                                         eject.widthAnchor.constraint(equalToConstant: 18)])
+            rowEnd = eject.leadingAnchor
+        }
         NSLayoutConstraint.activate([row.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
-                                     row.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor),
+                                     row.trailingAnchor.constraint(lessThanOrEqualTo: rowEnd),
                                      row.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
                                      icon.widthAnchor.constraint(equalToConstant: 16)])
         return cell
     }
 
-    // MARK: Drops: drag files onto a sidebar folder to move them there
+    // MARK: Drops: drag files onto a sidebar folder to copy them there, or move with Option
 
     func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
-        guard let entry = item as? SidebarEntry, entry.url != nil, index == NSOutlineViewDropOnItemIndex else { return [] }
-        return NSEvent.modifierFlags.contains(.option) ? .copy : .move
+        let folder = index == NSOutlineViewDropOnItemIndex ? (item as? SidebarEntry)?.url : nil
+        return DropIntent.validate(info, into: folder, over: outlineView)
     }
 
     func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
         guard let folder = (item as? SidebarEntry)?.url else { return false }
-        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        host?.drop(urls, into: folder, copy: NSEvent.modifierFlags.contains(.option))
+        if DropIntent.receivePromises(info, into: folder) { return true }
+        host?.drop(DropIntent.files(info), into: folder, copy: !DropIntent.moves)
         return true
     }
 }
@@ -285,7 +299,7 @@ extension Sidebar: NSMenuDelegate {
             info.target = self
             info.representedObject = url
         }
-        if case .volume = entry.kind, let url = entry.url, (try? url.resourceValues(forKeys: [.volumeIsEjectableKey]).volumeIsEjectable) == true {
+        if case .volume = entry.kind, let url = entry.url, Eject.drive(for: url) != nil {
             let eject = menu.addItem(withTitle: "Eject", action: #selector(eject), keyEquivalent: "")
             eject.target = self
             eject.representedObject = url
@@ -312,7 +326,11 @@ extension Sidebar: NSMenuDelegate {
 
     @objc private func eject(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
-        do { try NSWorkspace.shared.unmountAndEjectDevice(at: url) } catch { NSAlert(error: error).runModal() }
+        Eject.run(url)
+    }
+
+    @objc private func ejectPressed(_ sender: NSButton) {
+        if let path = sender.identifier?.rawValue { Eject.run(URL(fileURLWithPath: path)) }
     }
 }
 

@@ -13,6 +13,7 @@ enum Row {
 /// What the list asks its window to do.
 @MainActor
 protocol FileListHost: AnyObject {
+    var folder: URL? { get }
     func open(_ items: [FileItem])
     func rename(_ item: FileItem, to name: String)
     func contextMenu(for items: [FileItem]) -> NSMenu
@@ -44,6 +45,27 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
     private var searching = false
     private var renaming: FileItem?
     private var applyingSort = false   // the table also reports sort changes it makes itself (e.g. restoring columns)
+    /// While folders are being compared: what to say about a file, and in what colour.
+    var compareMark: ((URL) -> (String, NSColor)?)? {
+        didSet {
+            guard let column = table.tableColumn(withIdentifier: .init("compare")), column.isHidden != (compareMark == nil),
+                  let kind = table.tableColumn(withIdentifier: .init("kind")) else { return }
+            // Compare takes Type's place for now, so Size stays in view; none of this is saved as your column layout.
+            if compareMark != nil {
+                table.autosaveTableColumns = false
+                kindWasHidden = kind.isHidden
+                kind.isHidden = true
+                column.isHidden = false
+                table.moveColumn(table.column(withIdentifier: column.identifier), toColumn: 1)
+            } else {
+                column.isHidden = true
+                kind.isHidden = kindWasHidden
+                table.autosaveTableColumns = true
+            }
+            fitColumns()
+        }
+    }
+    private var kindWasHidden = false
 
     static let columns: [Column] = [
         Column(id: "name", title: "Name", width: 280, hiddenByDefault: false),
@@ -53,6 +75,7 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
         Column(id: "created", title: "Date created", width: 150, hiddenByDefault: true),
         Column(id: "tags", title: "Tags", width: 120, hiddenByDefault: true),
         Column(id: "folder", title: "Folder", width: 280, hiddenByDefault: true),
+        Column(id: "compare", title: "Compare", width: 90, hiddenByDefault: true),
     ]
 
     override init() {
@@ -64,7 +87,7 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
             col.minWidth = 50
             col.maxWidth = c.id == "name" ? 900 : 600   // a huge window can't leave a giant column behind
             col.isHidden = c.hiddenByDefault
-            col.sortDescriptorPrototype = NSSortDescriptor(key: c.id, ascending: true)
+            if c.id != "compare" { col.sortDescriptorPrototype = NSSortDescriptor(key: c.id, ascending: true) }
             if c.rightAligned { col.headerCell.alignment = .right }
             table.addTableColumn(col)
         }
@@ -84,12 +107,11 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
         table.target = self
         table.doubleAction = #selector(doubleClicked)
         table.list = self
-        table.registerForDraggedTypes([.fileURL])
-        // Other apps (browsers, Mail, chat) ask for a copy or a link; offer every kind so any of them can take it.
-        table.setDraggingSourceOperationMask([.copy, .move, .link, .generic], forLocal: false)
+        table.registerForDraggedTypes(DropIntent.draggedTypes)
         table.headerView?.menu = columnMenu()
         // The saved layout may come from a moment a search was showing; Folder belongs only to search results.
         table.tableColumn(withIdentifier: .init("folder"))?.isHidden = true
+        table.tableColumn(withIdentifier: .init("compare"))?.isHidden = true   // likewise, while comparing
 
         let layout = NSCollectionViewFlowLayout()
         layout.itemSize = NSSize(width: 118, height: 128)
@@ -105,9 +127,7 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
         grid.list = self
         grid.backgroundColors = [.textBackgroundColor]
         // Drag items out to other apps (a browser's upload box, Mail, the desktop) and drop files in.
-        grid.setDraggingSourceOperationMask([.copy, .move, .link, .generic], forLocal: false)
-        grid.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
-        grid.registerForDraggedTypes([.fileURL])
+        grid.registerForDraggedTypes(DropIntent.draggedTypes)
 
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true   // only appears when the list is narrower than its columns
@@ -143,22 +163,28 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
         }
         self.rows = rows
         // Stop measuring folders that are no longer listed (e.g. after leaving a big folder).
-        FolderSizes.shared.keepOnly(Set(rows.compactMap { $0.item?.isFolder == true ? $0.item?.url : nil }))
+        FolderSizes.shared.keepOnly(Set(rows.compactMap { $0.item?.isFolder == true && $0.item?.isShortcut == false ? $0.item?.url : nil }), for: self)
         table.reloadData()
         grid.reloadData()
         select(keep)
     }
 
-    var items: [FileItem] { rows.compactMap(\.item) }
+    var items: [FileItem] { rows.compactMap(\.item).filter { !$0.isShortcut } }
 
-    var selectedItems: [FileItem] {
+    /// What file actions work on: never the "~" and ".." rows.
+    var selectedItems: [FileItem] { highlighted.filter { !$0.isShortcut } }
+
+    private var highlighted: [FileItem] {
         if isGrid { return grid.selectionIndexPaths.sorted().compactMap { rows.indices.contains($0.item) ? rows[$0.item].item : nil } }
         return table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0].item : nil }
     }
 
+    /// What Enter or a double-click opens: the selection, or a "~" or ".." row if that's all there is.
+    var toOpen: [FileItem] { selectedItems.isEmpty ? highlighted : selectedItems }
+
     func select(_ urls: Set<URL>) {
         let wanted = Set(urls.map(\.canonicalPath))
-        let indexes = IndexSet(rows.indices.filter { rows[$0].item.map { wanted.contains($0.url.canonicalPath) } ?? false })
+        let indexes = IndexSet(rows.indices.filter { rows[$0].item.map { !$0.isShortcut && wanted.contains($0.url.canonicalPath) } ?? false })
         table.selectRowIndexes(indexes, byExtendingSelection: false)
         grid.selectionIndexPaths = Set(indexes.map { IndexPath(item: $0, section: 0) })
         if let first = indexes.first {
@@ -279,6 +305,10 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
         case .item(let item):
             guard let id = tableColumn?.identifier.rawValue else { return nil }
             let cell = reuse(tableView, id, withIcon: id == "name")
+            if item.isShortcut, id != "name" {
+                cell.textField?.stringValue = ""
+                return cell
+            }
             let text: String
             switch id {
             case "name": text = item.displayName; cell.imageView?.image = item.icon
@@ -298,6 +328,10 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
             cell.textField?.stringValue = text
             cell.textField?.alignment = id == "size" ? .right : .left
             cell.textField?.textColor = id == "name" ? .labelColor : .secondaryLabelColor
+            if id == "compare", let mark = compareMark?(item.url) {
+                cell.textField?.stringValue = mark.0
+                cell.textField?.textColor = mark.1
+            }
             cell.alphaValue = Clipboard.cutURLs.contains(item.url) || item.isHidden ? 0.5 : 1
             return cell
         }
@@ -356,35 +390,33 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
     // MARK: Drag and drop
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        rows[row].item?.url as NSURL?
+        rows[row].item?.isShortcut == true ? nil : rows[row].item?.url as NSURL?
     }
 
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
                    proposedDropOperation op: NSTableView.DropOperation) -> NSDragOperation {
         // Dropping onto a folder row goes into that folder; anywhere else, into the folder being shown.
-        if op == .on, rows.indices.contains(row), let item = rows[row].item, item.isFolder { return dragOperation(info) }
+        if op == .on, rows.indices.contains(row), let item = rows[row].item, item.isFolder, !item.isShortcut {
+            return DropIntent.validate(info, into: item.url, over: tableView)
+        }
         tableView.setDropRow(-1, dropOperation: .on)
-        return searching ? [] : dragOperation(info)
+        return DropIntent.validate(info, into: searching ? nil : host?.folder, over: tableView)
     }
 
     func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
-        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        guard !urls.isEmpty else { return false }
         let target = row >= 0 && rows.indices.contains(row) ? rows[row].item?.url : nil
-        host?.drop(urls, into: target, copy: dragOperation(info) == .copy)
+        if DropIntent.receivePromises(info, into: target ?? host?.folder) { return true }
+        let urls = DropIntent.files(info)
+        guard !urls.isEmpty else { return false }
+        host?.drop(urls, into: target, copy: !DropIntent.moves)
         return true
-    }
-
-    /// Option copies; otherwise move, like dragging within a drive in Explorer.
-    private func dragOperation(_ info: NSDraggingInfo) -> NSDragOperation {
-        NSEvent.modifierFlags.contains(.option) ? .copy : .move
     }
 
     // MARK: Column chooser (right-click the header)
 
     private func columnMenu() -> NSMenu {
         let menu = NSMenu()
-        for c in Self.columns where c.id != "name" && c.id != "folder" {
+        for c in Self.columns where c.id != "name" && c.id != "folder" && c.id != "compare" {
             let item = NSMenuItem(title: c.title, action: #selector(toggleColumn(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = c.id
@@ -410,7 +442,7 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
             view.show(title: "\(title) (\(count))", icon: nil, dimmed: false)
         case .item(let item):
             view.show(title: item.displayName, icon: item.icon, dimmed: Clipboard.cutURLs.contains(item.url) || item.isHidden)
-            view.loadThumbnail(item.url)
+            if !item.isShortcut { view.loadThumbnail(item.url) }
         }
         return view
     }
@@ -427,7 +459,7 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
     }
 
     func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> NSPasteboardWriting? {
-        rows[indexPath.item].item?.url as NSURL?
+        rows[indexPath.item].item?.isShortcut == true ? nil : rows[indexPath.item].item?.url as NSURL?
     }
 
     func collectionView(_ collectionView: NSCollectionView, validateDrop info: NSDraggingInfo,
@@ -435,19 +467,21 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
                         dropOperation: UnsafeMutablePointer<NSCollectionView.DropOperation>) -> NSDragOperation {
         // Onto a folder icon: into that folder. Anywhere else: into the folder being shown.
         let index = proposedIndexPath.pointee.item
-        if dropOperation.pointee == .on, rows.indices.contains(index), rows[index].item?.isFolder == true { return dragOperation(info) }
-        if searching { return [] }
+        if dropOperation.pointee == .on, rows.indices.contains(index), let item = rows[index].item, item.isFolder, !item.isShortcut {
+            return DropIntent.validate(info, into: item.url, over: collectionView)
+        }
         dropOperation.pointee = .before
-        return dragOperation(info)
+        return DropIntent.validate(info, into: searching ? nil : host?.folder, over: collectionView)
     }
 
     func collectionView(_ collectionView: NSCollectionView, acceptDrop info: NSDraggingInfo, indexPath: IndexPath,
                         dropOperation: NSCollectionView.DropOperation) -> Bool {
-        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        guard !urls.isEmpty else { return false }
-        let target = dropOperation == .on && rows.indices.contains(indexPath.item) && rows[indexPath.item].item?.isFolder == true
+        let target = dropOperation == .on && rows.indices.contains(indexPath.item) && rows[indexPath.item].item?.isFolder == true && rows[indexPath.item].item?.isShortcut == false
             ? rows[indexPath.item].item?.url : nil
-        host?.drop(urls, into: target, copy: dragOperation(info) == .copy)
+        if DropIntent.receivePromises(info, into: target ?? host?.folder) { return true }
+        let urls = DropIntent.files(info)
+        guard !urls.isEmpty else { return false }
+        host?.drop(urls, into: target, copy: !DropIntent.moves)
         return true
     }
 }
@@ -469,7 +503,7 @@ private func handleKey(_ event: NSEvent, list: FileList?) -> Bool {
     let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
     switch event.keyCode {
     case 36, 76:   // Return / Enter: open
-        host.open(list.selectedItems); return true
+        host.open(list.toOpen); return true
     case 120:      // F2: rename
         list.beginRename(); return true
     case 51 where flags.contains(.command):   // ⌘⌫: to the Trash
@@ -492,6 +526,17 @@ final class FileTable: NSTableView {
         if !handleKey(event, list: list) { super.keyDown(with: event) }
     }
 
+    override func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        DropIntent.sourceMask(context)
+    }
+
+    override func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }   // Option means move here, not "copy only"
+
+    override func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        super.draggingSession(session, endedAt: screenPoint, operation: operation)
+        DropIntent.ended(session, operation: operation)
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         let row = self.row(at: convert(event.locationInWindow, from: nil))
         if row >= 0, !selectedRowIndexes.contains(row) { selectRowIndexes([row], byExtendingSelection: false) }
@@ -511,7 +556,18 @@ final class FileGrid: NSCollectionView {
 
     override func mouseDown(with event: NSEvent) {
         super.mouseDown(with: event)
-        if event.clickCount == 2, let list, !list.selectedItems.isEmpty { list.host?.open(list.selectedItems) }
+        if event.clickCount == 2, let list, !list.toOpen.isEmpty { list.host?.open(list.toOpen) }
+    }
+
+    override func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        DropIntent.sourceMask(context)
+    }
+
+    override func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }   // Option means move here, not "copy only"
+
+    override func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        super.draggingSession(session, endedAt: screenPoint, operation: operation)
+        DropIntent.ended(session, operation: operation)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {

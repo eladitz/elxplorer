@@ -1,6 +1,7 @@
 // The app: menus and shortcuts, windows and tabs, session restore, and becoming the default folder viewer.
 
 import AppKit
+import SceneKit
 
 /// Built for the Mac App Store (`./build.sh appstore`): sandboxed, and the Store does the updating.
 enum Distribution {
@@ -38,6 +39,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        // `--snapshot-uninstall out.png [App name]`: the Uninstall Apps window, and that app's review sheet
+        // (out.png.review.png). Nothing is quit or moved.
+        if let i = args.firstIndex(of: "--snapshot-uninstall"), i + 1 < args.count {
+            Uninstaller.snapshotting = true
+            let name = i + 2 < args.count ? args[i + 2] : nil
+            Uninstaller.show(uninstalling: name.flatMap { n in Uninstall.scan().first { $0.name == n }?.url })
+            func draw(_ window: NSWindow?, _ path: String) {
+                guard let frame = window?.contentView?.superview, let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { return }
+                frame.cacheDisplay(in: frame.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+                let main = Uninstaller.shared?.window
+                draw(main, args[i + 1])
+                if let sheet = main?.attachedSheet { draw(sheet, args[i + 1] + ".review.png") }
+                exit(0)
+            }
+            return
+        }
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             let folder = i + 2 < args.count ? URL(fileURLWithPath: args[i + 2]) : Home.url
             let browser = newWindow(folder)
@@ -51,7 +71,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
+            // ELX_RIGHT=folder: side by side with that folder; ELX_COMPARE=1: compare the two; ELX_DETAILS=1: its details window too.
+            if let right = ProcessInfo.processInfo.environment["ELX_RIGHT"] {
+                browser.showBeside(URL(fileURLWithPath: right))
+                if ProcessInfo.processInfo.environment["ELX_COMPARE"] != nil { browser.compareFolders(nil) }
+            }
+            // ELX_SORT=n: open Sort Files, keep the first n cards, and draw it to out.png.sort.png.
+            if let n = ProcessInfo.processInfo.environment["ELX_SORT"].flatMap(Int.init) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { browser.swipeSort(nil); SwipeSorter.debugKeep(n); if ProcessInfo.processInfo.environment["ELX_SORT_TRASH"] != nil { SwipeSorter.debugTrashAndUndo() }; if let to = ProcessInfo.processInfo.environment["ELX_SORT_MOVE"] { SwipeSorter.debugMoveAndUndo(URL(fileURLWithPath: to)) }; if ProcessInfo.processInfo.environment["ELX_SORT_SCROLL"] != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { SwipeSorter.debugScroll() } } }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+                    if let w = NSApp.windows.first(where: { $0.title.hasPrefix("Sort") }), let frame = w.contentView?.superview,
+                       let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) {
+                        frame.cacheDisplay(in: frame.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1] + ".sort.png"))
+                    }
+                    // SceneKit draws with Metal, which the capture above misses: grab any 3D view on its own.
+                    func scn(_ v: NSView) -> SCNView? { (v as? SCNView) ?? v.subviews.lazy.compactMap(scn).first }
+                    if let w = NSApp.windows.first(where: { $0.title.hasPrefix("Sort") }), let root = w.contentView, let view = scn(root),
+                       let tiff = view.snapshot().tiffRepresentation {
+                        try? NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1] + ".3d.png"))
+                    }
+                }
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                if ProcessInfo.processInfo.environment["ELX_DETAILS"] != nil {
+                    browser.compareDetails()
+                    if let w = NSApp.windows.first(where: { $0.title.hasPrefix("Compare:") }), let frame = w.contentView?.superview,
+                       let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) {
+                        frame.cacheDisplay(in: frame.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1] + ".details.png"))
+                    }
+                }
                 if ProcessInfo.processInfo.environment["ELX_DEBUG"] != nil, let split = browser.window?.contentView?.subviews.compactMap({ $0 as? NSSplitView }).first {
                     print("split", split.bounds.width, split.subviews.map { "\($0.isHidden ? "hidden " : "")\(Int($0.frame.minX))+\(Int($0.frame.width))" })
                 }
@@ -93,9 +143,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for tab in browser.window?.tabbedWindows ?? [browser.window].compactMap({ $0 }) {
                 guard let b = tab.windowController as? Browser, seen.insert(ObjectIdentifier(b)).inserted, let url = b.folder else { continue }
                 ordered.append(url)
+                if let side = b.peer?.folder { ordered.append(side) }   // the right side comes back as the next tab
             }
         }
         Settings.shared.lastSession = ordered
+    }
+
+    /// Quitting mid-copy would leave half a folder behind, so it asks, and cleans up if you go ahead.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard Transfers.isBusy else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Files are still being copied"
+        alert.informativeText = "If you quit now, the copy stops and the item in progress is removed from the destination. Everything already finished stays."
+        alert.addButton(withTitle: "Keep Copying")
+        alert.addButton(withTitle: "Stop and Quit")
+        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        Transfers.stopAllAndWait()
+        return .terminateNow
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -130,7 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     var activeBrowser: Browser? {
-        (NSApp.keyWindow?.windowController as? Browser) ?? (NSApp.mainWindow?.windowController as? Browser) ?? Browser.all.last
+        ((NSApp.keyWindow?.windowController as? Browser) ?? (NSApp.mainWindow?.windowController as? Browser) ?? Browser.all.last)?.focused
     }
 
     @discardableResult
@@ -179,11 +243,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static let leftOut = -99
     static var omitted: NSMenuItem { let i = NSMenuItem(); i.tag = leftOut; return i }
 
-    @objc func website(_ sender: Any?) { NSWorkspace.shared.open(URL(string: "https://ai.itzkin.com/elxplorer.html")!) }
+    @objc func website(_ sender: Any?) { NSWorkspace.shared.open(URL(string: "https://ai.itzkin.com/elxplorer")!) }
     @objc func grantAccess(_ sender: Any?) {
         if Distribution.appStore { DiskAccess.ask(URL(fileURLWithPath: "/Volumes")) } else { FullDiskAccess.ask(fromMenu: true) }
     }
     @objc func donate(_ sender: Any?) { NSWorkspace.shared.open(Donation.page) }
+    @objc func uninstallApps(_ sender: Any?) { Uninstaller.show() }
     @objc func checkForUpdates(_ sender: Any?) { Task { await Updater.check(manual: true) } }
 
     @objc func restoreFinder(_ sender: Any?) {
@@ -250,17 +315,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             nil,
             item("Open", #selector(Browser.openSelection(_:)), down),
             item("Open in New Tab", #selector(Browser.openInNewTab(_:)), ""),
-            item("Close Tab", #selector(NSWindow.performClose(_:)), "w"),
+            item("Close Tab", #selector(Browser.performClose(_:)), "w"),
             nil,
             item("Rename", #selector(Browser.renameSelection(_:)), f2, []),
             item("Move to Trash", #selector(Browser.moveToTrash(_:)), backspace),
             item("Delete Permanently…", #selector(Browser.deletePermanently(_:)), backspace, [.command, .option]),
             nil,
             item("Compress to ZIP", #selector(Browser.compress(_:)), ""),
+            item("Eject", #selector(Browser.ejectDrive(_:)), "e"),
             item("Open in Terminal", #selector(Browser.openTerminal(_:)), "t", [.command, .option]),
             item("Pin to Quick access", #selector(Browser.pinFolder(_:)), "p", [.command, .control]),
             item("Show in Finder", #selector(Browser.showInFinder(_:)), "r", [.command, .option]),
             nil,
+            // Sandboxed, it can't touch other apps' files.
+            Distribution.appStore ? Self.omitted : item("Uninstall Apps…", #selector(uninstallApps(_:)), "u", [.command, .shift], target: self),
+            Distribution.appStore ? Self.omitted : NSMenuItem.separator(),
             item("Properties", #selector(Browser.showProperties(_:)), "i"),
         ])
         _ = menu("Edit", [
@@ -282,7 +351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let group = item("Group by", nil)
         group.submenu = groupMenu
         let sortMenu = NSMenu(title: "Sort by")
-        for c in FileList.columns where c.id != "tags" { sortMenu.addItem(item(c.title, #selector(Browser.sortBy(_:)), tag: c.id)) }
+        for c in FileList.columns where c.id != "tags" && c.id != "compare" { sortMenu.addItem(item(c.title, #selector(Browser.sortBy(_:)), tag: c.id)) }
         let sort = item("Sort by", nil)
         sort.submenu = sortMenu
         _ = menu("View", [
@@ -292,6 +361,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sort, group,
             item("Folders First", #selector(Browser.toggleFoldersFirst(_:))),
             item("Folder Sizes", #selector(Browser.toggleFolderSizes(_:))),
+            item("Show ~ and .. Folders", #selector(Browser.toggleParentRows(_:))),
+            nil,
+            item("Side by Side", #selector(Browser.toggleSideBySide(_:)), "\\"),
+            item("Compare Folders", #selector(Browser.compareFolders(_:)), "c", [.command, .shift]),
+            item("Sort Files by Swiping…", #selector(Browser.swipeSort(_:)), "k", [.command, .shift]),
             nil,
             item("Preview Pane", #selector(Browser.togglePreviewPane(_:)), "p", [.command, .option]),
             item("Auto Preview (pictures, video, PDF, text, 3D)", #selector(Browser.toggleAutoPreview(_:))),

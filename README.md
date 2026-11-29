@@ -7,7 +7,7 @@ Real cut & paste, Enter opens, F2 renames, a typeable address bar, and search yo
 
 <p align="center">
   <a href="https://github.com/eladitz/elxplorer/releases/latest/download/Elxplorer.dmg"><b>Download for Mac</b></a> ·
-  <a href="https://ai.itzkin.com/elxplorer.html">Website</a> ·
+  <a href="https://ai.itzkin.com/elxplorer">Website</a> ·
   <a href="https://ko-fi.com/eladitzkin">Support on Ko-fi ☕</a>
 </p>
 
@@ -32,6 +32,7 @@ Elxplorer takes the ten most common Finder complaints and answers each one:
 | Too little customisation | Customisable toolbar, Explorer-style menu bar in the window, rich right-click menu (Copy as Path, Open in Terminal, Compress, Open With…), every shortcut remappable in System Settings. |
 | Previews and metadata are limited | A **preview pane** that opens by itself for pictures, video, audio, **PDF, text and code, and 3D models** (STL, 3MF, OBJ, PLY, USDZ… drag to turn them), with details such as dimensions, camera, duration and pages. Several files show as a **pile**, newest on top. |
 | Bugs and odd layouts | Plain, standard AppKit; the window never resizes itself. |
+| Dragging an app to the Trash leaves its files behind | **File ▸ Uninstall Apps…** (⇧⌘U) lists every app with what it is, who made it, its size and when you last opened it. Uninstalling shows **every file that will go** (settings, caches, containers, login helpers, receipts) before anything moves; untick what to keep, **copy files out first**, and everything lands in the Trash with Put Back. |
 
 <p align="center">
   <img src="docs/search.png" width="410" alt="Search with filters">

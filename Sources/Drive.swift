@@ -2,6 +2,46 @@
 
 import AppKit
 
+/// Ejecting. macOS only calls some drives "ejectable": a USB hard disk says no, so anything not built in counts here.
+@MainActor
+enum Eject {
+    /// The drive to eject for this place, if it's one you can take away.
+    static func drive(for url: URL) -> URL? {
+        let keys: Set<URLResourceKey> = [.volumeURLKey, .volumeIsEjectableKey, .volumeIsRemovableKey, .volumeIsInternalKey]
+        guard let v = try? url.resourceValues(forKeys: keys), let volume = v.volume, volume.path != "/",
+              v.volumeIsEjectable == true || v.volumeIsRemovable == true || v.volumeIsInternal == false else { return nil }
+        return volume
+    }
+
+    static func run(_ drive: URL) {
+        let name = FileManager.default.displayName(atPath: drive.path)
+        if Transfers.touches(drive) {
+            let alert = NSAlert()
+            alert.messageText = "“\(name)” is still being copied to or from"
+            alert.informativeText = "Wait for the copy to finish, or stop it, and then eject."
+            alert.runModal()
+            return
+        }
+        // Elxplorer's own open folders and previews would keep the drive busy.
+        for browser in Browser.all { browser.leave(drive) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let failure = Result { try NSWorkspace.shared.unmountAndEjectDevice(at: drive) }.failureText
+            DispatchQueue.main.async {
+                guard let failure else { return }
+                let alert = NSAlert()
+                alert.messageText = "“\(name)” couldn't be ejected"
+                alert.informativeText = "\(failure)\n\nIf another app has a file open from it, close that and try again."
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+        }
+    }
+}
+
+private extension Result {
+    var failureText: String? { if case .failure(let error) = self { return error.localizedDescription }; return nil }
+}
+
 struct DriveInfo {
     let url: URL
     let name: String
@@ -141,7 +181,7 @@ enum DriveWindow {
         openButton.target = opener
         openButton.action = #selector(Opener.openDrive)
         var buttons: [NSView] = [NSView(), openButton]
-        if d.isEjectable {
+        if Eject.drive(for: url) != nil {
             let eject = NSButton(title: "Eject", target: opener, action: #selector(Opener.eject))
             buttons.insert(eject, at: 1)
         }
@@ -185,10 +225,8 @@ enum DriveWindow {
         }
 
         @MainActor @objc func eject() {
-            do {
-                try NSWorkspace.shared.unmountAndEjectDevice(at: url)
-                window?.close()
-            } catch { NSAlert(error: error).runModal() }
+            window?.close()
+            Eject.run(url)
         }
     }
 }
