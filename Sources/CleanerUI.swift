@@ -518,19 +518,17 @@ final class Cleaner: NSWindowController, NSWindowDelegate, NSOutlineViewDataSour
         var seen = Set<String>()
         let chosen = allItems.filter { ticked.contains($0.url.path) && seen.insert($0.url.path).inserted }
         guard !chosen.isEmpty else { return }
-        // Never every copy of something: one stays.
-        if let lost = r.duplicates.first(where: { g in g.copies.allSatisfy { ticked.contains($0.url.path) } }) {
-            let alert = NSAlert()
-            alert.messageText = "Every copy of “\(lost.copies[0].url.lastPathComponent)” is ticked"
-            alert.informativeText = "Untick one copy to keep, or use Tick Extra Copies."
-            alert.beginSheetModal(for: window)
-            return
-        }
+        // Every copy ticked is allowed, just said plainly in the confirmation.
+        let allGone = r.duplicates.filter { g in g.copies.allSatisfy { ticked.contains($0.url.path) } }
         let bytes = chosen.reduce(Int64(0)) { $0 + $1.size }
         let alert = NSAlert()
         alert.messageText = "Move \(chosen.count) item\(chosen.count == 1 ? "" : "s") (\(Format.size(bytes))) to the Trash?"
         var text = chosen.prefix(10).map { "• " + Home.abbreviate($0.url.path) }.joined(separator: "\n")
         if chosen.count > 10 { text += "\n…and \(chosen.count - 10) more" }
+        if !allGone.isEmpty {
+            let names = allGone.prefix(3).map { "“" + $0.copies[0].url.lastPathComponent + "”" }.joined(separator: ", ")
+            text += "\n\nEvery copy of " + names + (allGone.count > 3 ? " and \(allGone.count - 3) more" : "") + " is ticked, so none will be left."
+        }
         alert.informativeText = text + "\n\nYou can put them back from the Trash until you empty it. Quit the apps whose caches you remove."
         alert.addButton(withTitle: "Move to Trash")
         alert.addButton(withTitle: "Cancel")
