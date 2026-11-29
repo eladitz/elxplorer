@@ -1,4 +1,4 @@
-// The Clean Up window: pick a folder or drive, scan, then three lists: Biggest Files, Duplicates and Junk. Every
+// The Clean Up window: pick a folder or drive, scan, then four lists: Biggest Files, Duplicates, Junk and Ticked. Every
 // row says what the file is. Tick what should go and Move to Trash; "More Info" asks Claude whether the selected
 // item is safe to remove. Junk that's known to be safe starts ticked; nothing else does.
 
@@ -27,7 +27,7 @@ final class Cleaner: NSWindowController, NSWindowDelegate, NSOutlineViewDataSour
         init(group: DuplicateGroup) { item = nil; self.group = group; children = group.copies.map(Node.init(item:)) }
     }
 
-    enum Mode: Int { case biggest, duplicates, junk }
+    enum Mode: Int { case biggest, duplicates, junk, ticked }
 
     private var root = Home.url
     private var result: CleanScan.Result?
@@ -43,8 +43,8 @@ final class Cleaner: NSWindowController, NSWindowDelegate, NSOutlineViewDataSour
     private let scanButton = NSButton(title: "Scan", target: nil, action: nil)
     private let spinner = NSProgressIndicator()
     private let status = NSTextField(labelWithString: "")
-    private let tabs = NSSegmentedControl(labels: ["Biggest Files", "Duplicates", "Junk"], trackingMode: .selectOne, target: nil, action: nil)
-    private let outline = NSOutlineView()
+    private let tabs = NSSegmentedControl(labels: ["Biggest Files", "Duplicates", "Junk", "Ticked"], trackingMode: .selectOne, target: nil, action: nil)
+    private let outline = CleanOutline()
     private let icon = NSImageView()
     private let nameLabel = NSTextField(labelWithString: "")
     private let whyLabel = NSTextField(wrappingLabelWithString: "")
@@ -52,6 +52,8 @@ final class Cleaner: NSWindowController, NSWindowDelegate, NSOutlineViewDataSour
     private let moreButton = NSButton(title: "More Info", target: nil, action: nil)
     private let showButton = NSButton(title: "Show in Elxplorer", target: nil, action: nil)
     private let extraButton = NSButton(title: "Tick Extra Copies", target: nil, action: nil)
+    private let tickAllButton = NSButton(title: "Tick All", target: nil, action: nil)
+    private let untickAllButton = NSButton(title: "Untick All", target: nil, action: nil)
     private let total = NSTextField(labelWithString: "")
     private let trashButton = NSButton(title: "Move to Trash…", target: nil, action: nil)
     private let detail = NSStackView()
@@ -116,6 +118,9 @@ final class Cleaner: NSWindowController, NSWindowDelegate, NSOutlineViewDataSour
         column("size", "Size", 90)
         column("date", "Modified", 110)
         outline.tableColumns[0].resizingMask = []
+        outline.tableColumns[1].sortDescriptorPrototype = NSSortDescriptor(key: "name", ascending: true)
+        outline.tableColumns[3].sortDescriptorPrototype = NSSortDescriptor(key: "size", ascending: false)
+        outline.tableColumns[4].sortDescriptorPrototype = NSSortDescriptor(key: "date", ascending: false)
         outline.tableColumns[3].headerCell.alignment = .right
         outline.outlineTableColumn = outline.tableColumns[1]
         outline.rowHeight = 36
@@ -129,6 +134,10 @@ final class Cleaner: NSWindowController, NSWindowDelegate, NSOutlineViewDataSour
         outline.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         outline.indentationPerLevel = 14
         outline.setDraggingSourceOperationMask(.copy, forLocal: false)
+        // Dragging up or down marks rows; dragging sideways drags the files out.
+        outline.verticalMotionCanBeginDrag = false
+        outline.toggle = { [weak self] in self?.spacePressed() }
+        outline.contextMenu = { [weak self] in self?.contextMenu() }
         let scroll = NSScrollView()
         scroll.documentView = outline
         scroll.hasVerticalScroller = true
@@ -151,7 +160,11 @@ final class Cleaner: NSWindowController, NSWindowDelegate, NSOutlineViewDataSour
         detail.alignment = .top
         detail.spacing = 12
 
-        for b in [moreButton, showButton, extraButton, trashButton] { b.bezelStyle = .rounded; b.target = self }
+        for b in [moreButton, showButton, tickAllButton, untickAllButton, extraButton, trashButton] { b.bezelStyle = .rounded; b.target = self }
+        tickAllButton.action = #selector(tickAllPressed)
+        tickAllButton.toolTip = "Tick everything in this list"
+        untickAllButton.action = #selector(untickAllPressed)
+        untickAllButton.toolTip = "Untick everything in this list"
         moreButton.action = #selector(morePressed)
         moreButton.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
         moreButton.imagePosition = .imageLeading
@@ -162,7 +175,7 @@ final class Cleaner: NSWindowController, NSWindowDelegate, NSOutlineViewDataSour
         trashButton.action = #selector(trashPressed)
         trashButton.hasDestructiveAction = true
         total.textColor = .secondaryLabelColor
-        let bar = NSStackView(views: [moreButton, showButton, extraButton, NSView(), total, trashButton])
+        let bar = NSStackView(views: [moreButton, showButton, tickAllButton, untickAllButton, extraButton, NSView(), total, trashButton])
         bar.spacing = 8
 
         let line = NSBox()
@@ -300,26 +313,81 @@ final class Cleaner: NSWindowController, NSWindowDelegate, NSOutlineViewDataSour
         refresh()
     }
 
-    private func refresh() {
+    private func updateLabels() {
         let r = result
         tabs.setLabel("Biggest Files" + (r.map { " (\($0.biggest.count))" } ?? ""), forSegment: 0)
         let wasted = r?.duplicates.reduce(Int64(0)) { $0 + $1.wasted } ?? 0
-        tabs.setLabel("Duplicates" + (r.map { " (\($0.duplicates.count) groups · \(Format.size(wasted)) extra)" } ?? ""), forSegment: 1)
+        tabs.setLabel("Duplicates" + (r.map { " (\($0.duplicates.count) group\($0.duplicates.count == 1 ? "" : "s") · \(Format.size(wasted)) extra)" } ?? ""), forSegment: 1)
         let junk = r?.junk.reduce(Int64(0)) { $0 + $1.size } ?? 0
         tabs.setLabel("Junk" + (r == nil ? "" : " (\(Format.size(junk)))"), forSegment: 2)
+        let chosen = tickedItems
+        tabs.setLabel("Ticked" + (r == nil ? "" : " (\(chosen.count) · \(Format.size(chosen.reduce(Int64(0)) { $0 + $1.size })))"), forSegment: 3)
+    }
+
+    /// The list's order, from the column header the user clicked (biggest first until then).
+    private func sorted(_ items: [CleanItem]) -> [CleanItem] {
+        guard let d = outline.sortDescriptors.first, let key = d.key else { return items }
+        let up = d.ascending
+        switch key {
+        case "name": return items.sorted { ($0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending) == up }
+        case "date": return items.sorted { (($0.modified ?? .distantPast) < ($1.modified ?? .distantPast)) == up }
+        default: return items.sorted { ($0.size < $1.size) == up }
+        }
+    }
+
+    private func refresh() {
+        let r = result
+        updateLabels()
         switch mode {
-        case .biggest: nodes = (r?.biggest ?? []).map(Node.init(item:))
-        case .duplicates: nodes = (r?.duplicates ?? []).map(Node.init(group:))
-        case .junk: nodes = (r?.junk ?? []).map(Node.init(item:))
+        case .biggest: nodes = sorted(r?.biggest ?? []).map(Node.init(item:))
+        case .duplicates:
+            var groups = r?.duplicates ?? []
+            if let d = outline.sortDescriptors.first, let key = d.key {
+                let firsts = Dictionary(uniqueKeysWithValues: groups.indices.map { ($0, groups[$0].copies[0]) })
+                let order = sorted(Array(firsts.values)).map(\.url.path)
+                let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+                groups.sort { key == "size" ? (($0.wasted < $1.wasted) == d.ascending) : (rank[$0.copies[0].url.path] ?? 0) < (rank[$1.copies[0].url.path] ?? 0) }
+            }
+            nodes = groups.map(Node.init(group:))
+        case .junk: nodes = sorted(r?.junk ?? []).map(Node.init(item:))
+        case .ticked: nodes = sorted(tickedItems.sorted { $0.size > $1.size }).map(Node.init(item:))
         }
         outline.reloadData()
         if mode == .duplicates { outline.expandItem(nil, expandChildren: true) }
         empty.isHidden = !nodes.isEmpty
         empty.stringValue = scan != nil ? "Scanning…" : r == nil ? "Choose a folder or drive and press Scan." :
-            mode == .duplicates ? "No duplicate files of 1 MB or more." : mode == .junk ? "No junk found here." : "No files of 1 MB or more."
+            mode == .duplicates ? "No duplicate files of 1 MB or more." : mode == .junk ? "No junk found here." :
+            mode == .ticked ? "Nothing is ticked. Tick files in the other lists and they'll gather here." : "No files of 1 MB or more."
         extraButton.isHidden = mode != .duplicates
         updateTotal()
         showDetail()
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
+        let keep = Set(selectedItems.map(\.url.path))
+        refresh()
+        let rows = IndexSet((0..<outline.numberOfRows).filter { keep.contains((outline.item(atRow: $0) as? Node)?.item?.url.path ?? "") })
+        outline.selectRowIndexes(rows, byExtendingSelection: false)
+    }
+
+    /// Everything ticked, each file once.
+    private var tickedItems: [CleanItem] {
+        var seen = Set<String>()
+        return allItems.filter { ticked.contains($0.url.path) && seen.insert($0.url.path).inserted }
+    }
+
+    /// The files in the rows given; a duplicate group's row stands for all its copies.
+    private func items(inRows rows: IndexSet) -> [CleanItem] {
+        rows.flatMap { r -> [CleanItem] in
+            guard let node = outline.item(atRow: r) as? Node else { return [] }
+            return node.item.map { [$0] } ?? node.group?.copies ?? []
+        }
+    }
+
+    private func setTicked(_ items: [CleanItem], _ on: Bool) {
+        for it in items { if on { ticked.insert(it.url.path) } else { ticked.remove(it.url.path) } }
+        outline.reloadData(forRowIndexes: IndexSet(0..<outline.numberOfRows), columnIndexes: [0])
+        updateTotal()
     }
 
     private var allItems: [CleanItem] {
@@ -331,6 +399,10 @@ final class Cleaner: NSWindowController, NSWindowDelegate, NSOutlineViewDataSour
         var seen = Set<String>()
         let chosen = allItems.filter { ticked.contains($0.url.path) && seen.insert($0.url.path).inserted }
         let bytes = chosen.reduce(Int64(0)) { $0 + $1.size }
+        updateLabels()
+        let shown = items(inRows: IndexSet(0..<outline.numberOfRows))
+        tickAllButton.isEnabled = shown.contains { !ticked.contains($0.url.path) }
+        untickAllButton.isEnabled = shown.contains { ticked.contains($0.url.path) }
         total.stringValue = chosen.isEmpty ? "Nothing ticked" : "\(chosen.count) ticked · \(Format.size(bytes))"
         trashButton.isEnabled = !chosen.isEmpty && scan == nil
     }
@@ -411,16 +483,63 @@ final class Cleaner: NSWindowController, NSWindowDelegate, NSOutlineViewDataSour
     func outlineViewSelectionDidChange(_ notification: Notification) { showDetail() }
 
     @objc private func checkPressed(_ sender: NSButton) {
-        guard let node = outline.item(atRow: sender.tag) as? Node, let it = node.item else { return }
         let rows = outline.selectedRowIndexes.contains(sender.tag) ? outline.selectedRowIndexes : [sender.tag]
-        for r in rows {
-            guard let path = (outline.item(atRow: r) as? Node)?.item?.url.path else { continue }
-            if sender.state == .on { ticked.insert(path) } else { ticked.remove(path) }
-        }
-        _ = it
-        outline.reloadData(forRowIndexes: rows, columnIndexes: [0])
-        updateTotal()
+        setTicked(items(inRows: rows), sender.state == .on)
     }
+
+    /// Space: tick the selected rows, or untick them if they're all ticked already.
+    private func spacePressed() {
+        let chosen = items(inRows: outline.selectedRowIndexes)
+        guard !chosen.isEmpty else { return }
+        setTicked(chosen, !chosen.allSatisfy { ticked.contains($0.url.path) })
+    }
+
+    @objc private func tickAllPressed() { setTicked(items(inRows: IndexSet(0..<outline.numberOfRows)), true) }
+    @objc private func untickAllPressed() {
+        setTicked(items(inRows: IndexSet(0..<outline.numberOfRows)), false)
+        if mode == .ticked { refresh() }
+    }
+    @objc private func tickSelected() { setTicked(items(inRows: outline.selectedRowIndexes), true) }
+    @objc private func untickSelected() { setTicked(items(inRows: outline.selectedRowIndexes), false) }
+    @objc private func copyPaths() {
+        let paths = items(inRows: outline.selectedRowIndexes).map(\.url.path)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(paths.joined(separator: "\n"), forType: .string)
+    }
+    @objc private func quickLookPressed() {
+        guard let panel = QLPreviewPanel.shared() else { return }
+        if QLPreviewPanel.sharedPreviewPanelExists() && panel.isVisible { panel.orderOut(nil) } else { panel.makeKeyAndOrderFront(nil) }
+    }
+
+    /// Right-click: works on the clicked row, or on every selected row if it's one of them.
+    private func contextMenu() -> NSMenu? {
+        let row = outline.clickedRow
+        guard row >= 0 else { return nil }
+        if !outline.selectedRowIndexes.contains(row) { outline.selectRowIndexes([row], byExtendingSelection: false) }
+        let chosen = items(inRows: outline.selectedRowIndexes)
+        let n = chosen.count == 1 ? "" : " \(chosen.count) Items"
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector, _ on: Bool = true) {
+            let i = menu.addItem(withTitle: title, action: on ? action : nil, keyEquivalent: "")
+            i.target = self
+        }
+        add("Tick" + n, #selector(tickSelected), chosen.contains { !ticked.contains($0.url.path) })
+        add("Untick" + n, #selector(untickSelected), chosen.contains { ticked.contains($0.url.path) })
+        menu.addItem(.separator())
+        add("Tick All in This List", #selector(tickAllPressed), tickAllButton.isEnabled)
+        add("Untick All in This List", #selector(untickAllPressed), untickAllButton.isEnabled)
+        menu.addItem(.separator())
+        add("More Info", #selector(morePressed), moreButton.isEnabled)
+        add("Quick Look", #selector(quickLookPressed), chosen.count == 1)
+        add("Show in Elxplorer", #selector(showPressed))
+        add(chosen.count == 1 ? "Copy Path" : "Copy Paths", #selector(copyPaths))
+        return menu
+    }
+
+    // Quick Look for the selected file.
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { true }
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) { panel.dataSource = self; panel.delegate = self }
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) { panel.dataSource = nil; panel.delegate = nil }
 
     private var selectedItems: [CleanItem] {
         outline.selectedRowIndexes.compactMap { (outline.item(atRow: $0) as? Node)?.item }
@@ -563,5 +682,30 @@ final class Cleaner: NSWindowController, NSWindowDelegate, NSOutlineViewDataSour
         alert.messageText = "\(failed.count) item\(failed.count == 1 ? "" : "s") couldn't be moved"
         alert.informativeText = failed.prefix(8).map { "• " + Home.abbreviate($0.path) }.joined(separator: "\n") + (reason.map { "\n\n" + $0 } ?? "")
         alert.beginSheetModal(for: window)
+    }
+}
+
+extension Cleaner: QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+    nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
+        MainActor.assumeIsolated { selectedPreviewURL == nil ? 0 : 1 }
+    }
+    nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
+        MainActor.assumeIsolated { selectedPreviewURL as NSURL? }
+    }
+    var selectedPreviewURL: URL? {
+        (outline.item(atRow: outline.selectedRow) as? Node)?.item?.url
+    }
+}
+
+/// The Clean Up list: Space ticks the selected rows, right-click offers the usual actions.
+final class CleanOutline: NSOutlineView {
+    var toggle: (() -> Void)?
+    var contextMenu: (() -> NSMenu?)?
+    override func keyDown(with event: NSEvent) {
+        if event.charactersIgnoringModifiers == " " { toggle?() } else { super.keyDown(with: event) }
+    }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        _ = super.menu(for: event)   // sets clickedRow
+        return contextMenu?()
     }
 }
