@@ -16,6 +16,17 @@ enum FinderFavorites {
             return (LSSharedFileListItemCopyDisplayName(item).takeRetainedValue() as String, url)
         }
     }
+
+    /// Takes a folder off Finder's Favorites (the two lists are one, so it goes from Finder's sidebar too).
+    static func remove(_ url: URL) {
+        guard let list = LSSharedFileListCreate(nil, kLSSharedFileListFavoriteItems.takeUnretainedValue(), nil)?.takeRetainedValue() else { return }
+        var seed: UInt32 = 0
+        let items = LSSharedFileListCopySnapshot(list, &seed)?.takeRetainedValue() as? [LSSharedFileListItem] ?? []
+        let flags = UInt32(kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes)
+        for item in items where (LSSharedFileListItemCopyResolvedURL(item, flags, nil)?.takeRetainedValue() as URL?)?.standardizedFileURL == url.standardizedFileURL {
+            LSSharedFileListItemRemove(list, item)
+        }
+    }
 }
 
 final class SidebarEntry: NSObject {
@@ -29,6 +40,7 @@ final class SidebarEntry: NSObject {
     var usedFraction: Double?
     var tooltip: String?
     var pinned = false
+    var favorite = false   // from Finder's Favorites
 
     init(_ title: String, icon: NSImage? = nil, url: URL? = nil, kind: Kind) {
         self.title = title
@@ -113,7 +125,9 @@ final class Sidebar: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
         // ELX_DEMO (screenshots for the website) leaves out personal favourites and pins.
         let demo = ProcessInfo.processInfo.environment["ELX_DEMO"] != nil
         for (name, url) in (demo ? [] : FinderFavorites.load()) where !listed(url) && !volumes.contains(url.standardizedFileURL) {
-            quick.children.append(folder(name, url, "star"))
+            let entry = folder(name, url, "star")
+            entry.favorite = true
+            quick.children.append(entry)
         }
         for url in (demo ? [] : Settings.shared.pinned) where !listed(url) {
             let entry = folder(url.lastPathComponent, url, "pin")
@@ -289,6 +303,12 @@ extension Sidebar: NSMenuDelegate {
             unpin.target = self
             unpin.representedObject = entry
         }
+        if entry.favorite {
+            let remove = menu.addItem(withTitle: "Remove from Favorites", action: #selector(removeFavorite), keyEquivalent: "")
+            remove.target = self
+            remove.representedObject = entry
+            remove.toolTip = "Also removes it from Finder's sidebar, which shares this list. The folder itself stays."
+        }
         if case .search(let saved) = entry.kind {
             let delete = menu.addItem(withTitle: "Delete Saved Search", action: #selector(deleteSearch), keyEquivalent: "")
             delete.target = self
@@ -313,6 +333,12 @@ extension Sidebar: NSMenuDelegate {
     @objc private func unpin(_ sender: NSMenuItem) {
         guard let url = (sender.representedObject as? SidebarEntry)?.url else { return }
         Settings.shared.pinned.removeAll { $0 == url }
+    }
+
+    @objc private func removeFavorite(_ sender: NSMenuItem) {
+        guard let url = (sender.representedObject as? SidebarEntry)?.url else { return }
+        FinderFavorites.remove(url)
+        reload()
     }
 
     @objc private func deleteSearch(_ sender: NSMenuItem) {
