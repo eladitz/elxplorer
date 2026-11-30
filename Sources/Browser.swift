@@ -886,8 +886,11 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
             if shortcut.name == ".." { goUp(nil) } else { navigate(to: shortcut.url) }
             return
         }
-        let folders = chosen.filter(\.isFolder)
-        let files = chosen.filter { !$0.isFolder }
+        // Mailboxes open in Elxplorer's own mail reader.
+        let mail = Set(chosen.filter { MailReader.handles($0.url) }.map(\.url))
+        for url in mail { MailReader.show(url) }
+        let folders = chosen.filter { $0.isFolder && !mail.contains($0.url) }
+        let files = chosen.filter { !$0.isFolder && !mail.contains($0.url) }
         for file in files { NSWorkspace.shared.open(file.url) }
         guard let first = folders.first else { return }
         navigate(to: first.url)

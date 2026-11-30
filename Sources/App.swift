@@ -39,6 +39,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        // `--snapshot-mail out.png mailbox [row]`: opens the mailbox, selects that row (newest first) and draws the window,
+        // plus the message itself as out.png.message.png (a window snapshot can't capture it).
+        if let i = args.firstIndex(of: "--snapshot-mail"), i + 2 < args.count {
+            let row = i + 3 < args.count ? Int(args[i + 3]) ?? 0 : 0
+            MailReader.snapshotDone = { reader in
+                reader.select(row: row)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    if let frame = reader.window?.contentView?.superview, let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) {
+                        frame.cacheDisplay(in: frame.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+                    }
+                    reader.snapshotMessage { image in
+                        if let tiff = image?.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+                            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1] + ".message.png"))
+                        }
+                        exit(0)
+                    }
+                }
+            }
+            MailReader.show(URL(fileURLWithPath: args[i + 2]))
+            return
+        }
         // `--snapshot-uninstall out.png [App name]`: the Uninstall Apps window, and that app's review sheet
         // (out.png.review.png). Nothing is quit or moved.
         if let i = args.firstIndex(of: "--snapshot-uninstall"), i + 1 < args.count {
@@ -276,6 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func donate(_ sender: Any?) { NSWorkspace.shared.open(Donation.page) }
     @objc func uninstallApps(_ sender: Any?) { Uninstaller.show() }
     @objc func cleanUp(_ sender: Any?) { Cleaner.show() }
+    @objc func openMailbox(_ sender: Any?) { MailReader.choose() }
     @objc func checkForUpdates(_ sender: Any?) { Task { await Updater.check(manual: true) } }
 
     @objc func restoreFinder(_ sender: Any?) {
@@ -342,6 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             nil,
             item("Open", #selector(Browser.openSelection(_:)), down),
             item("Open in New Tab", #selector(Browser.openInNewTab(_:)), ""),
+            item("Open Mailbox…", #selector(openMailbox(_:)), "m", [.command, .shift], target: self),
             item("Close Tab", #selector(Browser.performClose(_:)), "w"),
             nil,
             item("Rename", #selector(Browser.renameSelection(_:)), f2, []),
