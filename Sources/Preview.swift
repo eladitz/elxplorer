@@ -19,12 +19,27 @@ enum Details {
         func value(_ key: CFString) -> Any? { MDItemCopyAttribute(md, key) }
         func number(_ key: CFString) -> Double? { (value(key) as? NSNumber)?.doubleValue }
 
-        if let w = number(kMDItemPixelWidth), let h = number(kMDItemPixelHeight) { rows.append(("Dimensions", "\(Int(w)) × \(Int(h))")) }
+        // Pictures: read straight from the file, which works where Spotlight hasn't indexed it (other drives, new downloads).
+        let picture = image(url)
+        if !picture.isEmpty { rows += picture }
+        if picture.isEmpty, let w = number(kMDItemPixelWidth), let h = number(kMDItemPixelHeight) { rows.append(("Dimensions", "\(Int(w)) × \(Int(h))")) }
         if let s = number(kMDItemDurationSeconds), s > 0 {
             rows.append(("Length", Duration.seconds(s).formatted(.time(pattern: s >= 3600 ? .hourMinuteSecond : .minuteSecond))))
         }
         if let codecs = value(kMDItemCodecs) as? [String], !codecs.isEmpty { rows.append(("Codecs", codecs.joined(separator: ", "))) }
         if let rate = number(kMDItemTotalBitRate) ?? number(kMDItemAudioBitRate) { rows.append(("Bit rate", "\(Int(rate / 1000)) kbps")) }
+        if picture.isEmpty { spotlightPhoto(&rows, value, number) }
+        if let pages = number(kMDItemNumberOfPages) { rows.append(("Pages", "\(Int(pages))")) }
+        if let title = value(kMDItemTitle) as? String, !title.isEmpty { rows.append(("Title", title)) }
+        if let authors = value(kMDItemAuthors) as? [String], !authors.isEmpty { rows.append(("Authors", authors.joined(separator: ", "))) }
+        if let version = value(kMDItemVersion) as? String { rows.append(("Version", version)) }
+        if let from = value(kMDItemWhereFroms) as? [String], let first = from.first { rows.append(("Downloaded from", first)) }
+        if picture.isEmpty, let lat = number(kMDItemLatitude), let lon = number(kMDItemLongitude) { rows.append(("GPS", String(format: "%.5f, %.5f", lat, lon))) }
+        return rows
+    }
+
+    /// Camera and exposure from Spotlight, for files ImageIO can't read.
+    private static func spotlightPhoto(_ rows: inout [(String, String)], _ value: (CFString) -> Any?, _ number: (CFString) -> Double?) {
         let camera = [value(kMDItemAcquisitionMake) as? String, value(kMDItemAcquisitionModel) as? String].compactMap { $0 }
         if !camera.isEmpty { rows.append(("Camera", camera.joined(separator: " "))) }
         var exposure: [String] = []
@@ -33,14 +48,82 @@ enum Details {
         if let iso = number(kMDItemISOSpeed) { exposure.append("ISO \(Int(iso))") }
         if let mm = number(kMDItemFocalLength) { exposure.append("\(Int(mm)) mm") }
         if !exposure.isEmpty { rows.append(("Exposure", exposure.joined(separator: "  "))) }
-        if let pages = number(kMDItemNumberOfPages) { rows.append(("Pages", "\(Int(pages))")) }
-        if let title = value(kMDItemTitle) as? String, !title.isEmpty { rows.append(("Title", title)) }
-        if let authors = value(kMDItemAuthors) as? [String], !authors.isEmpty { rows.append(("Authors", authors.joined(separator: ", "))) }
-        if let version = value(kMDItemVersion) as? String { rows.append(("Version", version)) }
-        if let from = value(kMDItemWhereFroms) as? [String], let first = from.first { rows.append(("Downloaded from", first)) }
-        if let lat = number(kMDItemLatitude), let lon = number(kMDItemLongitude) { rows.append(("Location", String(format: "%.5f, %.5f", lat, lon))) }
+    }
+
+    /// Resolution, colour and EXIF of a picture, read from the file's header (the pixels aren't decoded).
+    static func image(_ url: URL) -> [(String, String)] {
+        guard let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return [] }
+        let exif = p[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+        let tiff = p[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+        let gps = p[kCGImagePropertyGPSDictionary] as? [CFString: Any] ?? [:]
+        func num(_ d: [CFString: Any], _ k: CFString) -> Double? { (d[k] as? NSNumber)?.doubleValue }
+        func text(_ d: [CFString: Any], _ k: CFString) -> String? {
+            (d[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters)).nilIfEmpty
+        }
+        var rows: [(String, String)] = []
+
+        if var w = num(p, kCGImagePropertyPixelWidth), var h = num(p, kCGImagePropertyPixelHeight) {
+            if let o = num(p, kCGImagePropertyOrientation), o >= 5 { swap(&w, &h) }   // stored sideways, shown upright
+            let mp = w * h / 1_000_000
+            rows.append(("Dimensions", "\(Int(w)) × \(Int(h))" + (mp >= 0.1 ? String(format: "  (%.1f MP)", mp) : "")))
+        }
+        if let dpi = num(p, kCGImagePropertyDPIWidth), dpi > 0 {
+            let h = num(p, kCGImagePropertyDPIHeight) ?? dpi
+            rows.append(("Resolution", h == dpi ? "\(Int(dpi.rounded())) dpi" : "\(Int(dpi.rounded())) × \(Int(h.rounded())) dpi"))
+        }
+        let profile = text(p, kCGImagePropertyProfileName)?.replacingOccurrences(of: " IEC61966-2.1", with: "")
+        var colour = [text(p, kCGImagePropertyColorModel), profile].compactMap { $0 }
+        if let bits = num(p, kCGImagePropertyDepth) { colour.append("\(Int(bits))-bit") }
+        if (p[kCGImagePropertyHasAlpha] as? Bool) == true { colour.append("transparency") }
+        if !colour.isEmpty { rows.append(("Color", colour.joined(separator: " · "))) }
+        let frames = CGImageSourceGetCount(source)
+        if frames > 1 { rows.append(("Frames", "\(frames)")) }
+
+        if let taken = text(exif, kCGImagePropertyExifDateTimeOriginal) ?? text(tiff, kCGImagePropertyTIFFDateTime) {
+            let f = DateFormatter(); f.dateFormat = "yyyy:MM:dd HH:mm:ss"; f.locale = Locale(identifier: "en_US_POSIX")
+            rows.append(("Taken", f.date(from: taken).map { Format.date.string(from: $0) } ?? taken))
+        }
+        let make = text(tiff, kCGImagePropertyTIFFMake), model = text(tiff, kCGImagePropertyTIFFModel)
+        // Most models already start with the make ("Canon EOS R5"); don't say it twice.
+        let repeatsMake = make.map { model?.localizedCaseInsensitiveContains($0) ?? false } ?? false
+        let cam = [repeatsMake ? nil : make, model].compactMap { $0 }.joined(separator: " ")
+        if !cam.isEmpty { rows.append(("Camera", cam)) }
+        if let lens = text(exif, kCGImagePropertyExifLensModel) { rows.append(("Lens", lens)) }
+
+        var exposure: [String] = []
+        if let f = num(exif, kCGImagePropertyExifFNumber) { exposure.append(String(format: "ƒ/%.1f", f)) }
+        if let t = num(exif, kCGImagePropertyExifExposureTime), t > 0 {
+            exposure.append(t < 1 ? "1/\(Int((1 / t).rounded()))s" : String(format: "%.1fs", t))
+        }
+        if let iso = (exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber])?.first { exposure.append("ISO \(iso.intValue)") }
+        if let bias = num(exif, kCGImagePropertyExifExposureBiasValue), abs(bias) >= 0.05 { exposure.append(String(format: "%+.1f EV", bias)) }
+        if !exposure.isEmpty { rows.append(("Exposure", exposure.joined(separator: "  "))) }
+        if let mm = num(exif, kCGImagePropertyExifFocalLength) {
+            var focal = String(format: mm < 10 ? "%.1f mm" : "%.0f mm", mm)
+            if let eq = num(exif, kCGImagePropertyExifFocalLenIn35mmFilm), eq > 0, Int(eq) != Int(mm) { focal += "  (\(Int(eq)) mm full-frame)" }
+            rows.append(("Focal length", focal))
+        }
+        if let flash = num(exif, kCGImagePropertyExifFlash) { rows.append(("Flash", Int(flash) & 1 == 1 ? "Fired" : "Off")) }
+        if let wb = num(exif, kCGImagePropertyExifWhiteBalance) { rows.append(("White balance", wb == 0 ? "Auto" : "Manual")) }
+        if let software = text(tiff, kCGImagePropertyTIFFSoftware) { rows.append(("Software", software)) }
+
+        if var lat = num(gps, kCGImagePropertyGPSLatitude), var lon = num(gps, kCGImagePropertyGPSLongitude) {
+            if text(gps, kCGImagePropertyGPSLatitudeRef) == "S" { lat = -lat }
+            if text(gps, kCGImagePropertyGPSLongitudeRef) == "W" { lon = -lon }
+            var place = String(format: "%.5f, %.5f", lat, lon)
+            if let alt = num(gps, kCGImagePropertyGPSAltitude) {
+                place += String(format: "  · %@%.0f m", num(gps, kCGImagePropertyGPSAltitudeRef) == 1 ? "−" : "", alt)
+            }
+            rows.append(("GPS", place))
+        }
         return rows
     }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
 @MainActor
