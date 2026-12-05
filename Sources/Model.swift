@@ -153,6 +153,11 @@ final class Settings {
         set { set((try? JSONEncoder().encode(newValue)) ?? Data(), "savedSearches") }
     }
 
+    /// Where files sent by Quick Share are saved (nil: Downloads).
+    var quickShareFolder: URL? {
+        get { d.string(forKey: "quickShareFolder").map { URL(fileURLWithPath: $0) } }
+        set { d.set(newValue?.path, forKey: "quickShareFolder") }
+    }
     /// Where phone files were last copied to.
     var phoneDestination: URL? {
         get { d.string(forKey: "phoneDestination").map { URL(fileURLWithPath: $0) } }

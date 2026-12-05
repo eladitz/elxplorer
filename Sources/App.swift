@@ -61,10 +61,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MailReader.show(URL(fileURLWithPath: args[i + 2]))
             return
         }
-        // `--snapshot-phone out.png [Folder/Sub]`: the first plugged-in phone's window, opened at that folder.
+        // `--snapshot-phone out.png [Folder/Sub]`: a window showing the first plugged-in phone, opened at that folder.
         if let i = args.firstIndex(of: "--snapshot-phone"), i + 1 < args.count {
-            PhoneWindow.snapshotWalk = i + 2 < args.count ? args[i + 2].split(separator: "/").map(String.init) : []
-            PhoneWindow.snapshotDone = { w in
+            PhoneView.snapshotWalk = i + 2 < args.count ? args[i + 2].split(separator: "/").map(String.init) : []
+            PhoneView.snapshotDone = { w in
                 if let frame = w.window?.contentView?.superview, let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) {
                     frame.cacheDisplay(in: frame.bounds, to: rep)
                     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
@@ -72,7 +72,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 exit(0)
             }
             guard let phone = PhoneWatcher.shared.devices.first else { print("no phone"); exit(1) }
-            PhoneWindow.show(phone.id)
+            let browser = newWindow(Home.url)
+            browser.showPhone(phone.id)
+            browser.window?.makeKeyAndOrderFront(nil)
+            // If the phone never answers (another app holds it), draw what's showing anyway.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
+                if let frame = browser.window?.contentView?.superview, let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) {
+                    frame.cacheDisplay(in: frame.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+                }
+                exit(0)
+            }
             return
         }
         // `--snapshot-uninstall out.png [App name]`: the Uninstall Apps window, and that app's review sheet
@@ -177,6 +187,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Donation.usageLine = { "You've used it on \($0) different days so far." }
         Donation.start()
+        QuickShare.shared.start()   // Android phones can send here by Quick Share while Elxplorer runs
+        _ = PhoneWatcher.shared
         #if APPSTORE
         DiskAccess.restore()
         if DiskAccess.needed { DiskAccess.ask(first: true) }
@@ -313,6 +325,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func uninstallApps(_ sender: Any?) { Uninstaller.show() }
     @objc func cleanUp(_ sender: Any?) { Cleaner.show() }
     @objc func openMailbox(_ sender: Any?) { MailReader.choose() }
+    @objc func toggleQuickShare(_ sender: NSMenuItem) {
+        QuickShare.shared.enabled.toggle()
+        sender.state = QuickShare.shared.enabled ? .on : .off
+    }
     @objc func checkForUpdates(_ sender: Any?) { Task { await Updater.check(manual: true) } }
 
     @objc func restoreFinder(_ sender: Any?) {
@@ -380,6 +396,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Open", #selector(Browser.openSelection(_:)), down),
             item("Open in New Tab", #selector(Browser.openInNewTab(_:)), ""),
             item("Open Mailbox…", #selector(openMailbox(_:)), "m", [.command, .shift], target: self),
+            { let i = item("Receive from Phones (Quick Share)", #selector(toggleQuickShare(_:)), "", target: self)
+              i.state = QuickShare.shared.enabled ? .on : .off
+              return i }(),
             item("Close Tab", #selector(Browser.performClose(_:)), "w"),
             nil,
             item("Rename", #selector(Browser.renameSelection(_:)), f2, []),

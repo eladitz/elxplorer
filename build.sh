@@ -42,6 +42,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSHumanReadableCopyright</key><string>Elad Itzkin</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Elxplorer shows this Mac to Android phones on your Wi-Fi, so they can send files with Quick Share.</string>
+    <key>NSBonjourServices</key><array><string>_FC9F5ED42C8A._tcp</string></array>
     <key>NSAppleEventsUsageDescription</key><string>Elxplorer asks Finder to show items when you choose “Show in Finder”.</string>
     <key>CFBundleDocumentTypes</key>
     <array>

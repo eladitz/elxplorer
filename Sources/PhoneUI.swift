@@ -1,5 +1,5 @@
-// Phones and cameras plugged in by USB: the sidebar lists them (PhoneWatcher) and each opens in a window of its
-// own (PhoneWindow) to browse, copy or move to the Mac, send from the Mac, rename and delete. MTP.swift speaks
+// Phones and cameras plugged in by USB: the sidebar lists them (PhoneWatcher) and each opens in an Elxplorer tab,
+// where PhoneView takes the place of the file list: browse, copy or move to the Mac, send from the Mac, rename, delete. MTP.swift speaks
 // to the phone; every phone call runs on the device's own serial queue, never on the main thread.
 
 import AppKit
@@ -42,35 +42,34 @@ final class PhoneWatcher {
             let now = MTPDeviceInfo.scan()
             let gone = devices.filter { d in !now.contains { $0.id == d.id } }
             devices = now
-            gone.forEach { PhoneWindow.unplugged($0.id) }
+            gone.forEach { PhoneView.unplugged($0.id) }
             NotificationCenter.default.post(name: Self.changed, object: nil)
         }
     }
 }
 
-// MARK: The window
+// MARK: The view (inside a Browser tab)
 
 @MainActor
-final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate,
+final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                          NSFilePromiseProviderDelegate, NSSearchFieldDelegate, NSMenuDelegate, NSTextFieldDelegate {
-    private static var windows: [UInt64: PhoneWindow] = [:]
+    private static let live = NSHashTable<PhoneView>.weakObjects()
+    /// One open connection per phone, shared by every tab showing it.
+    private static var sessions: [UInt64: (device: MTPDevice, users: Int)] = [:]
     /// `--snapshot-phone`: folder names to open one after another once the phone answers.
     static var snapshotWalk: [String] = []
-    static var snapshotDone: ((PhoneWindow) -> Void)?
-    static var first: PhoneWindow? { windows.values.first }
+    static var snapshotDone: ((PhoneView) -> Void)?
 
-    static func show(_ id: UInt64) {
-        if let w = windows[id] { w.window?.makeKeyAndOrderFront(nil); return }
-        guard let info = PhoneWatcher.shared.devices.first(where: { $0.id == id }) ?? MTPDeviceInfo.scan().first(where: { $0.id == id }) else { return }
-        let w = PhoneWindow(info)
-        windows[id] = w
-        w.showWindow(nil)
-        w.connect()
+    static func unplugged(_ id: UInt64) {
+        for v in live.allObjects where v.info.id == id { v.lost() }
+        sessions[id] = nil
     }
 
-    static func unplugged(_ id: UInt64) { windows[id]?.lost() }
+    /// Tells the tab what to show in its address bar and title.
+    var onChange: ((_ path: String) -> Void)?
+    var name: String { info.name }
 
-    private let info: MTPDeviceInfo
+    let info: MTPDeviceInfo
     private var device: MTPDevice?
     private var storage: MTPStorage?
     private var storages: [MTPStorage] = []
@@ -86,8 +85,6 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
     private var retry: Timer?
 
     private let table = NSTableView()
-    private let pathLabel = NSTextField(labelWithString: "")
-    private let backButton = NSButton(), upButton = NSButton()
     private let filter = NSSearchField()
     private let status = NSTextField(labelWithString: "")
     private let progress = NSProgressIndicator()
@@ -101,17 +98,12 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
     private let storagePopup = NSPopUpButton()
     private var actionButtons: [NSButton] = []
 
-    private init(_ info: MTPDeviceInfo) {
+    init(_ info: MTPDeviceInfo) {
         self.info = info
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = info.name
-        window.minSize = NSSize(width: 620, height: 360)
-        window.setFrameAutosaveName("PhoneWindow")
-        if window.frame.origin == .zero { window.center() }
-        super.init(window: window)
-        window.delegate = self
+        super.init(frame: .zero)
+        Self.live.add(self)
         build()
+        connect()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -119,7 +111,7 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
     // MARK: Layout
 
     private func build() {
-        guard let content = window?.contentView else { return }
+        let content = self
         func button(_ symbol: String, _ tip: String, _ action: Selector) -> NSButton {
             let b = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: tip)!, target: self, action: action)
             b.bezelStyle = .texturedRounded
@@ -133,13 +125,6 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
             actionButtons.append(b)
             return b
         }
-        backButton.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back")
-        backButton.bezelStyle = .texturedRounded; backButton.target = self; backButton.action = #selector(goBack); backButton.toolTip = "Back (⌘[)"
-        upButton.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: "Up")
-        upButton.bezelStyle = .texturedRounded; upButton.target = self; upButton.action = #selector(goUp); upButton.toolTip = "Up one folder (⌘↑)"
-        pathLabel.lineBreakMode = .byTruncatingHead
-        pathLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         storagePopup.target = self
         storagePopup.action = #selector(storageChosen)
         storagePopup.isHidden = true
@@ -147,14 +132,13 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
         filter.delegate = self
         filter.widthAnchor.constraint(equalToConstant: 160).isActive = true
 
-        let top = NSStackView(views: [backButton, upButton, storagePopup, pathLabel, NSView(), button("arrow.clockwise", "Refresh (⌘R)", #selector(refresh)), filter])
-        top.spacing = 6
         let actions = NSStackView(views: [
             labelled("Copy to Mac…", "arrow.down.to.line", #selector(copyToMac)),
             labelled("Move to Mac…", "arrow.down.doc", #selector(moveToMac)),
             labelled("Send to Phone…", "arrow.up.to.line", #selector(sendToPhone)),
             labelled("New Folder", "folder.badge.plus", #selector(newFolder)),
             labelled("Delete", "trash", #selector(deleteSelection)),
+            NSView(), storagePopup, filter,   // back, up and the path are the tab's own toolbar and address bar
         ])
         actions.spacing = 6
 
@@ -210,16 +194,14 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
         overlay.alignment = .centerX
         overlay.setViews([spinner, overlayText, overlayButton], in: .center)
 
-        for v in [top, actions, scroll, bottom, overlay] as [NSView] {
+        for v in [actions, scroll, bottom, overlay] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(v)
         }
         NSLayoutConstraint.activate([
-            top.topAnchor.constraint(equalTo: content.topAnchor, constant: 10),
-            top.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            top.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-            actions.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 8),
+            actions.topAnchor.constraint(equalTo: content.topAnchor, constant: 8),
             actions.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            actions.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
             scroll.topAnchor.constraint(equalTo: actions.bottomAnchor, constant: 8),
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
@@ -254,6 +236,15 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
         retry?.invalidate()
         say("Connecting to \(info.name)…", spinning: true)
         let info = self.info
+        if device == nil, let shared = Self.sessions[info.id] {
+            Self.sessions[info.id]?.users += 1
+            let d = shared.device
+            d.queue.async {
+                let list = (try? d.storages()) ?? []
+                DispatchQueue.main.async { MainActor.assumeIsolated { self.connected(d, list) } }
+            }
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let d = try MTPDevice(info)
@@ -267,6 +258,8 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
     }
 
     private func connected(_ d: MTPDevice, _ list: [MTPStorage]) {
+        guard !closed else { return }
+        if device == nil, Self.sessions[info.id]?.device !== d { Self.sessions[info.id] = (d, 1) }
         device = d
         storages = list
         guard let first = list.first else {
@@ -283,7 +276,6 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
         storagePopup.addItems(withTitles: list.map(\.name))
         storagePopup.isHidden = list.count < 2
         storage = first
-        window?.subtitle = d.model.isEmpty ? "" : "\(d.manufacturer) \(d.model)"
         navigate([], record: false)
     }
 
@@ -329,10 +321,24 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
         endTransfer(nil)
     }
 
-    func windowWillClose(_ notification: Notification) {
+    private var closed = false
+
+    /// The tab closed or went elsewhere: let go of the phone (when no other tab shows it).
+    func close() {
+        guard !closed else { return }
+        closed = true
         retry?.invalidate()
-        if let d = device { d.cancel(); d.queue.async { d.close() } }
-        Self.windows[info.id] = nil
+        guard let d = device else { return }
+        device = nil
+        if busy { d.cancel() }
+        if let s = Self.sessions[info.id], s.device === d {
+            if s.users <= 1 {
+                Self.sessions[info.id] = nil
+                d.queue.async { d.close() }
+            } else {
+                Self.sessions[info.id]?.users -= 1
+            }
+        }
     }
 
     // MARK: Browsing
@@ -378,15 +384,19 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
     }
 
     private func updatePath() {
-        pathLabel.stringValue = ([storage?.name ?? info.name] + path.map(\.name)).joined(separator: "  ›  ")
-        backButton.isEnabled = !history.isEmpty
-        upButton.isEnabled = !path.isEmpty
+        onChange?(([info.name] + (storages.count > 1 ? [storage?.name ?? ""] : []) + path.map(\.name)).joined(separator: "  ›  "))
         updateButtons()
     }
 
-    @objc private func goBack() { if let last = history.popLast() { navigate(last, record: false) } }
-    @objc private func goUp() { if !path.isEmpty { navigate(Array(path.dropLast())) } }
-    @objc private func refresh() { if device == nil { connect() } else { navigate(path, record: false) } }
+    var canGoBack: Bool { !history.isEmpty }
+    var canGoUp: Bool { !path.isEmpty }
+    @objc func goBack() { if let last = history.popLast() { navigate(last, record: false) } }
+    @objc func goUp() { if !path.isEmpty { navigate(Array(path.dropLast())) } }
+    @objc func refresh() { if device == nil { connect() } else { navigate(path, record: false) } }
+    func openSelected() { if selected.count == 1 { open(selected[0]) } }
+    func renameSelected() { if table.selectedRow >= 0 { table.editColumn(0, row: table.selectedRow, with: nil, select: true) } }
+    func selectAll() { table.selectAll(nil) }
+    func focus() { window?.makeFirstResponder(table) }
 
     @objc private func storageChosen() {
         let i = storagePopup.indexOfSelectedItem
@@ -650,11 +660,11 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
         cancelButton.isHidden = true
         updateButtons()
         updateStatus()
-        if let error, (error as? MTPError)?.message != MTPError.cancelled.message, window?.isVisible == true {
+        if let error, (error as? MTPError)?.message != MTPError.cancelled.message, let window, window.isVisible {
             let alert = NSAlert()
             alert.messageText = "That didn't finish"
             alert.informativeText = error.localizedDescription
-            alert.beginSheetModal(for: window!)
+            alert.beginSheetModal(for: window)
         }
     }
 
@@ -674,8 +684,8 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
         return out
     }
 
-    @objc private func copyToMac() { chooseMacFolder(move: false) }
-    @objc private func moveToMac() { chooseMacFolder(move: true) }
+    @objc func copyToMac() { chooseMacFolder(move: false) }
+    @objc func moveToMac() { chooseMacFolder(move: true) }
 
     private func chooseMacFolder(move: Bool) {
         let chosen = targets
@@ -749,7 +759,7 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
         (NSApp.delegate as? AppDelegate)?.reveal(url)
     }
 
-    @objc private func sendToPhone() {
+    @objc func sendToPhone() {
         guard let window else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -833,7 +843,7 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
         return name
     }
 
-    @objc private func newFolder() {
+    @objc func newFolder() {
         guard let d = device, let storage, !busy else { return }
         let name = Self.freeName("New Folder", among: Set(items.map { $0.name.lowercased() }))
         let parent = folderHandle
@@ -857,7 +867,7 @@ final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSo
         }
     }
 
-    @objc private func deleteSelection() {
+    @objc func deleteSelection() {
         let chosen = targets
         guard !chosen.isEmpty, let window, device != nil, !busy else { return }
         let alert = NSAlert()

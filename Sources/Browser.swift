@@ -32,6 +32,11 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     private var compareSession: CompareSession?
 
     private(set) var folder: URL?
+    /// A phone shown in this tab instead of a folder (elxphone://<registry id>).
+    private var phoneView: PhoneView?
+    private var phoneURL: URL?
+    /// Where this tab is: the phone, or the folder.
+    private var location: URL? { phoneURL ?? folder }
     private var history: [URL] = []
     private var future: [URL] = []
     private var items: [FileItem] = []
@@ -141,6 +146,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     private func retire() {
+        phoneView?.close()
         searchRun?.cancel()
         watcher = nil
         FolderSizes.shared.release(list)
@@ -319,6 +325,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     @objc func toggleSideBySide(_ sender: Any?) {
+        if phoneTakes(#selector(toggleSideBySide(_:))) { return }
         let main = host ?? self
         if main.peer != nil { main.closeSide(fromMenu: true) } else { main.openSide() }
     }
@@ -411,6 +418,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     fileprivate func updateTitle() {
+        if let phone = phoneView, host == nil { window?.title = phone.name; return }
         guard host == nil, let window, let folder else { return }
         let name = FileManager.default.displayName(atPath: folder.path)
         window.title = peer?.folder.map { "\(name) | \(FileManager.default.displayName(atPath: $0.path))" } ?? name
@@ -437,6 +445,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     @objc func openBeside(_ sender: Any?) {
+        if phoneTakes(#selector(openBeside(_:))) { return }
         guard let url = list.selectedItems.first(where: \.isFolder)?.url else { return }
         if let host {
             host.navigate(to: url)
@@ -448,6 +457,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     // MARK: Compare
 
     @objc func compareFolders(_ sender: Any?) {
+        if phoneTakes(#selector(compareFolders(_:))) { return }
         let main = host ?? self
         // Two folders picked in a list: those two.
         let chosen = list.selectedItems
@@ -691,6 +701,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     // MARK: Navigation
 
     func navigate(to target: URL, record: Bool = true, select: Set<URL> = []) {
+        if target.scheme == Self.phoneScheme, let id = target.host.flatMap(UInt64.init) { return showPhone(id, record: record) }
         let url = target.standardizedFileURL.resolvingSymlinksInPath()
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
@@ -703,10 +714,11 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
             navigate(to: url.deletingLastPathComponent(), record: record, select: [url])
             return
         }
-        if record, let folder, folder != url {
-            history.append(folder)
+        if record, let location, location != url {
+            history.append(location)
             future.removeAll()
         }
+        hidePhone()
         endSearch()
         folder = url
         let name = FileManager.default.displayName(atPath: url.path)
@@ -852,23 +864,26 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     @objc func goBack(_ sender: Any?) {
+        if let phone = phoneView, phone.canGoBack { return phone.goBack() }
         guard let previous = history.popLast() else { return }
-        if let folder { future.append(folder) }
-        navigate(to: previous, record: false, select: folder.map { [$0] } ?? [])
+        if let location { future.append(location) }
+        navigate(to: previous, record: false, select: phoneURL == nil ? folder.map { [$0] } ?? [] : [])
     }
 
     @objc func goForward(_ sender: Any?) {
         guard let next = future.popLast() else { return }
-        if let folder { history.append(folder) }
+        if let location { history.append(location) }
         navigate(to: next, record: false)
     }
 
     @objc func goUp(_ sender: Any?) {
+        if let phone = phoneView { return phone.goUp() }
         guard let folder, folder.path != "/" else { return }
         navigate(to: folder.deletingLastPathComponent(), select: [folder])   // land on the folder we came from
     }
 
     @objc func refresh(_ sender: Any?) {
+        if let phone = phoneView { return phone.refresh() }
         FolderSizes.shared.forget(items.filter(\.isFolder).map(\.url))
         reload()
     }
@@ -964,12 +979,12 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         return folder
     }
 
-    @objc func openSelection(_ sender: Any?) { open(list.selectedItems) }
-    @objc func cut(_ sender: Any?) { if !selection.isEmpty { Clipboard.copy(selection, cut: true) } }
-    @objc func copy(_ sender: Any?) { if !selection.isEmpty { Clipboard.copy(selection, cut: false) } }
+    @objc func openSelection(_ sender: Any?) { if phoneTakes(#selector(openSelection(_:))) { return }; open(list.selectedItems) }
+    @objc func cut(_ sender: Any?) { if phoneTakes(#selector(cut(_:))) { return }; if !selection.isEmpty { Clipboard.copy(selection, cut: true) } }
+    @objc func copy(_ sender: Any?) { if phoneTakes(#selector(copy(_:))) { return }; if !selection.isEmpty { Clipboard.copy(selection, cut: false) } }
 
-    @objc func paste(_ sender: Any?) { pasteInto(folder) }
-    @objc func pasteIntoSelection(_ sender: Any?) { pasteInto(targetFolder) }
+    @objc func paste(_ sender: Any?) { if phoneTakes(#selector(paste(_:))) { return }; pasteInto(folder) }
+    @objc func pasteIntoSelection(_ sender: Any?) { if phoneTakes(#selector(pasteIntoSelection(_:))) { return }; pasteInto(targetFolder) }
 
     private func pasteInto(_ destination: URL?) {
         guard let destination else { return }
@@ -980,16 +995,18 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     @objc func copyPath(_ sender: Any?) {
+        if phoneTakes(#selector(copyPath(_:))) { return }
         let paths = selection.isEmpty ? [folder].compactMap { $0 } : selection
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(paths.map(\.path).joined(separator: "\n"), forType: .string)
     }
 
-    @objc func renameSelection(_ sender: Any?) { list.beginRename() }
-    @objc func moveToTrash(_ sender: Any?) { trash(permanently: false) }
-    @objc func deletePermanently(_ sender: Any?) { trash(permanently: true) }
+    @objc func renameSelection(_ sender: Any?) { if phoneTakes(#selector(renameSelection(_:))) { return }; list.beginRename() }
+    @objc func moveToTrash(_ sender: Any?) { if phoneTakes(#selector(moveToTrash(_:))) { return }; trash(permanently: false) }
+    @objc func deletePermanently(_ sender: Any?) { if phoneTakes(#selector(deletePermanently(_:))) { return }; trash(permanently: true) }
 
     @objc func newFolder(_ sender: Any?) {
+        if phoneTakes(#selector(newFolder(_:))) { return }
         guard let folder else { return }
         do {
             let url = try FileOps.newFolder(in: folder)
@@ -999,10 +1016,10 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         } catch { showError(error.localizedDescription) }
     }
 
-    @objc func newTextDocument(_ sender: Any?) { newFile("New Text Document.txt", "") }
-    @objc func newMarkdown(_ sender: Any?) { newFile("New Document.md", "") }
-    @objc func newRichText(_ sender: Any?) { newFile("New Rich Text Document.rtf", "{\\rtf1\\ansi\\deff0 }") }
-    @objc func newHTML(_ sender: Any?) { newFile("New Page.html", "<!doctype html>\n<html>\n<head><meta charset=\"utf-8\"><title></title></head>\n<body>\n\n</body>\n</html>\n") }
+    @objc func newTextDocument(_ sender: Any?) { if phoneTakes(#selector(newTextDocument(_:))) { return }; newFile("New Text Document.txt", "") }
+    @objc func newMarkdown(_ sender: Any?) { if phoneTakes(#selector(newMarkdown(_:))) { return }; newFile("New Document.md", "") }
+    @objc func newRichText(_ sender: Any?) { if phoneTakes(#selector(newRichText(_:))) { return }; newFile("New Rich Text Document.rtf", "{\\rtf1\\ansi\\deff0 }") }
+    @objc func newHTML(_ sender: Any?) { if phoneTakes(#selector(newHTML(_:))) { return }; newFile("New Page.html", "<!doctype html>\n<html>\n<head><meta charset=\"utf-8\"><title></title></head>\n<body>\n\n</body>\n</html>\n") }
 
     private func newFile(_ name: String, _ contents: String) {
         guard let folder else { return }
@@ -1016,6 +1033,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     @objc func compress(_ sender: Any?) {
+        if phoneTakes(#selector(compress(_:))) { return }
         let urls = selection
         guard !urls.isEmpty else { return }
         do {
@@ -1029,6 +1047,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
 
     /// Go through this folder's files one card at a time: keep or send to the Trash.
     @objc func swipeSort(_ sender: Any?) {
+        if phoneTakes(#selector(swipeSort(_:))) { return }
         guard let folder else { return }
         let files = list.items.filter { !$0.isFolder }
         guard !files.isEmpty else { return showError("There are no files in this folder to sort (folders are skipped).") }
@@ -1036,17 +1055,20 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     @objc func openTerminal(_ sender: Any?) {
+        if phoneTakes(#selector(openTerminal(_:))) { return }
         guard let dir = targetFolder else { return }
         let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
         NSWorkspace.shared.open([dir], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
     }
 
     @objc func pinFolder(_ sender: Any?) {
+        if phoneTakes(#selector(pinFolder(_:))) { return }
         guard let dir = targetFolder, !Settings.shared.pinned.contains(dir) else { return }
         Settings.shared.pinned.append(dir)
     }
 
     @objc func showProperties(_ sender: Any?) {
+        if phoneTakes(#selector(showProperties(_:))) { return }
         if let item = list.selectedItems.first { Properties.show(item) }
         else if let folder { Properties.show(FileItem(url: folder)) }
     }
@@ -1054,6 +1076,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     /// Like Explorer's: the folder each chosen item is in, in a new window, with the items selected. Most useful
     /// in search results, which mix many folders. One window per folder, at most five.
     @objc func openFileLocation(_ sender: Any?) {
+        if phoneTakes(#selector(openFileLocation(_:))) { return }
         let folders = Dictionary(grouping: selection, by: { $0.deletingLastPathComponent().standardizedFileURL })
         for (folder, items) in folders.prefix(5) {
             guard let browser = (NSApp.delegate as? AppDelegate)?.newWindow(folder) else { continue }
@@ -1064,16 +1087,19 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     /// The escape hatch: the same files in Finder (asked for by name, so it works even when Elxplorer is the default).
     /// Clean Up on the selected folder, or on this one.
     @objc func cleanUpHere(_ sender: Any?) {
+        if phoneTakes(#selector(cleanUpHere(_:))) { return }
         let target = selection.count == 1 && list.selectedItems.first?.isFolder == true ? selection[0] : folder
         Cleaner.show(target ?? Home.url)
     }
 
     @objc func uninstallApp(_ sender: Any?) {
+        if phoneTakes(#selector(uninstallApp(_:))) { return }
         guard let app = selection.first(where: { $0.pathExtension.lowercased() == "app" }) else { return }
         Uninstaller.show(uninstalling: app)
     }
 
     @objc func showInFinder(_ sender: Any?) {
+        if phoneTakes(#selector(showInFinder(_:))) { return }
         let targets = selection.isEmpty ? [folder].compactMap { $0 } : selection
         let list = targets.map { "POSIX file \"\($0.path.replacingOccurrences(of: "\"", with: "\\\""))\"" }.joined(separator: ", ")
         // Sandboxed, Elxplorer can't script Finder; it can't be the default browser there either, so asking
@@ -1090,6 +1116,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     static var elingo: URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.itzkin.elingo") }
 
     @objc func translateWithElingo(_ sender: Any?) {
+        if phoneTakes(#selector(translateWithElingo(_:))) { return }
         guard let app = Self.elingo else { return }
         NSWorkspace.shared.open(selection, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
     }
@@ -1112,6 +1139,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     @objc func openWithOther(_ sender: Any?) {
+        if phoneTakes(#selector(openWithOther(_:))) { return }
         let panel = NSOpenPanel()
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowedContentTypes = [.application]
@@ -1121,19 +1149,21 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     @objc func openInNewTab(_ sender: Any?) {
+        if phoneTakes(#selector(openInNewTab(_:))) { return }
         for item in list.selectedItems where item.isFolder { (NSApp.delegate as? AppDelegate)?.openTab(item.url, beside: self) }
     }
 
     @objc override func selectAll(_ sender: Any?) {
+        if phoneTakes(#selector(selectAll(_:))) { return }
         if list.isGrid { list.grid.selectAll(sender) } else { list.table.selectAll(sender) }
     }
 
     @objc func find(_ sender: Any?) { window?.makeFirstResponder(host == nil && peer != nil ? paneSearch : searchField) }
 
     // View options
-    @objc func showDetails(_ sender: Any?) { Settings.shared.viewMode = "details" }
-    @objc func showIcons(_ sender: Any?) { Settings.shared.viewMode = "icons" }
-    @objc func toggleView(_ sender: Any?) { Settings.shared.viewMode = list.isGrid ? "details" : "icons" }
+    @objc func showDetails(_ sender: Any?) { if phoneTakes(#selector(showDetails(_:))) { return }; Settings.shared.viewMode = "details" }
+    @objc func showIcons(_ sender: Any?) { if phoneTakes(#selector(showIcons(_:))) { return }; Settings.shared.viewMode = "icons" }
+    @objc func toggleView(_ sender: Any?) { if phoneTakes(#selector(toggleView(_:))) { return }; Settings.shared.viewMode = list.isGrid ? "details" : "icons" }
     @objc func togglePreviewPane(_ sender: Any?) { preview.isHidden ? openPreview() : closePreview() }
 
     private func openPreview() {
@@ -1170,6 +1200,17 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if let phone = phoneView, let action = menuItem.action {
+            switch action {
+            case #selector(goBack(_:)): return phone.canGoBack || !history.isEmpty
+            case #selector(goForward(_:)): return !future.isEmpty
+            case #selector(goUp(_:)): return phone.canGoUp
+            case #selector(refresh(_:)), #selector(newFolder(_:)), #selector(selectAll(_:)): return true
+            case #selector(moveToTrash(_:)), #selector(deletePermanently(_:)), #selector(openSelection(_:)),
+                 #selector(renameSelection(_:)), #selector(copy(_:)): return true
+            default: if Self.fileActions.contains(action) { return false }
+            }
+        }
         let s = Settings.shared
         switch menuItem.action {
         case #selector(ejectDrive(_:)):
@@ -1438,11 +1479,99 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
             return
         }
         if case .phone(let id) = entry.kind {
-            PhoneWindow.show(id)
+            let url = Self.phoneURL(id)
+            if newTab { (NSApp.delegate as? AppDelegate)?.openTab(url, beside: self) } else { navigate(to: url) }
             return
         }
         guard let url = entry.url else { return }
         if newTab { (NSApp.delegate as? AppDelegate)?.openTab(url, beside: self) } else { navigate(to: url) }
+    }
+
+    // MARK: A phone in this tab
+
+    static let phoneScheme = "elxphone"
+    static func phoneURL(_ id: UInt64) -> URL { URL(string: "\(phoneScheme)://\(id)")! }
+
+    /// Commands that act on files in the folder list, which is hidden while a phone shows.
+    private static let fileActions: Set<Selector> = [
+        #selector(openSelection(_:)), #selector(cut(_:)), #selector(copy(_:)), #selector(paste(_:)), #selector(pasteIntoSelection(_:)),
+        #selector(copyPath(_:)), #selector(renameSelection(_:)), #selector(moveToTrash(_:)), #selector(deletePermanently(_:)),
+        #selector(newFolder(_:)), #selector(newTextDocument(_:)), #selector(newMarkdown(_:)), #selector(newRichText(_:)), #selector(newHTML(_:)),
+        #selector(compress(_:)), #selector(swipeSort(_:)), #selector(openTerminal(_:)), #selector(pinFolder(_:)), #selector(showProperties(_:)),
+        #selector(openFileLocation(_:)), #selector(cleanUpHere(_:)), #selector(uninstallApp(_:)), #selector(showInFinder(_:)),
+        #selector(translateWithElingo(_:)), #selector(openWithOther(_:)), #selector(openInNewTab(_:)), #selector(compareFolders(_:)),
+        #selector(toggleSideBySide(_:)), #selector(openBeside(_:)), #selector(toggleView(_:)), #selector(showDetails(_:)), #selector(showIcons(_:)),
+        #selector(elconvoConvert(_:)), #selector(elconvoTool(_:)), #selector(openWithApp(_:)), #selector(ejectDrive(_:)),
+    ]
+
+    /// While a phone shows, file commands go to it, or do nothing: they'd act on the hidden folder list.
+    private func phoneTakes(_ action: Selector) -> Bool {
+        guard let phone = phoneView else { return false }
+        switch action {
+        case #selector(moveToTrash(_:)), #selector(deletePermanently(_:)): phone.deleteSelection()
+        case #selector(newFolder(_:)): phone.newFolder()
+        case #selector(openSelection(_:)): phone.openSelected()
+        case #selector(renameSelection(_:)): phone.renameSelected()
+        case #selector(selectAll(_:)): phone.selectAll()
+        case #selector(copy(_:)): phone.copyToMac()
+        default: NSSound.beep()
+        }
+        return true
+    }
+
+    func showPhone(_ id: UInt64, record: Bool = true) {
+        let url = Self.phoneURL(id)
+        if phoneURL == url { return }
+        guard let info = PhoneWatcher.shared.devices.first(where: { $0.id == id }) ?? MTPDeviceInfo.scan().first(where: { $0.id == id }) else {
+            showError("That phone isn't plugged in any more.")
+            return
+        }
+        if record, let location, location != url {
+            history.append(location)
+            future.removeAll()
+        }
+        hidePhone()
+        endSearch()
+        let phone = PhoneView(info)
+        phoneView = phone
+        phoneURL = url
+        phone.translatesAutoresizingMaskIntoConstraints = false
+        pane.addSubview(phone)
+        // In place of the file list and preview; the sidebar stays (it's frame-based, so follow its edge).
+        let besideSidebar = host == nil && !sidebar.scroll.isHidden
+        NSLayoutConstraint.activate([
+            phone.topAnchor.constraint(equalTo: split.topAnchor),
+            besideSidebar ? phone.leadingAnchor.constraint(equalTo: sidebar.scroll.trailingAnchor, constant: 1)
+                          : phone.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
+            phone.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
+            phone.bottomAnchor.constraint(equalTo: pane.bottomAnchor),
+        ])
+        for v in [searchBar, list.scroll, preview, status, previewOpener] as [NSView] { v.isHidden = true }
+        watcher = nil
+        phone.onChange = { [weak self] path in
+            guard let self else { return }
+            self.address.show(nil, title: path)
+            self.paneAddress.show(nil, title: path)
+            (self.host ?? self).updateTitle()
+        }
+        address.show(nil, title: info.name)
+        paneAddress.show(nil, title: info.name)
+        (host ?? self).sidebar.highlight(nil)
+        if host == nil { window?.representedURL = nil }
+        updateTitle()
+        phone.focus()
+    }
+
+    /// Back to the folder list.
+    private func hidePhone() {
+        guard let phone = phoneView else { return }
+        phone.close()
+        phone.removeFromSuperview()
+        phoneView = nil
+        phoneURL = nil
+        for v in [list.scroll, status] as [NSView] { v.isHidden = false }
+        searchBar.isHidden = !searching
+        updatePreview()   // also decides whether the preview tab shows
     }
 
     // MARK: Status bar
