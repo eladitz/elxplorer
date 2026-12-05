@@ -4,6 +4,7 @@
 // Everything here blocks; callers run it on `queue`.
 
 import AppKit
+import CryptoKit
 import IOKit
 import IOUSBHost
 
@@ -109,6 +110,7 @@ final class MTPDevice: @unchecked Sendable {
 
     /// Ask to stop the transfer in progress (safe from any thread).
     func cancel() { lock.lock(); cancelFlag = true; lock.unlock() }
+    var isCancelledNow: Bool { isCancelled }
     private var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelFlag }
     func resetCancel() { lock.lock(); cancelFlag = false; lock.unlock() }
 
@@ -257,6 +259,25 @@ final class MTPDevice: @unchecked Sendable {
     }
 
     func thumbnail(_ handle: UInt32) throws -> Data { try transaction(0x100A, [handle]).data }
+
+    /// `length` bytes from `offset` (GetPartialObject; the 64-bit form when the phone has it).
+    func partial(_ object: MTPObject, offset: UInt64, length: UInt32) throws -> Data {
+        if supported.contains(0x95C1) {
+            return try transaction(0x95C1, [object.handle, UInt32(truncatingIfNeeded: offset), UInt32(offset >> 32), length]).data
+        }
+        guard offset + UInt64(length) <= 0xFFFFFFFF else { throw MTPError(message: "The phone can't read past 4 GB.") }
+        return try transaction(0x101B, [object.handle, UInt32(offset), length]).data
+    }
+
+    /// SHA-256 of the whole file, read straight from the phone (nothing is saved).
+    func sha256(_ object: MTPObject, progress: @escaping (UInt64) -> Void) throws -> Data {
+        var hash = SHA256()
+        var done: UInt64 = 0
+        try transaction(0x1009, [object.handle]) { data in
+            hash.update(data: data); done += UInt64(data.count); progress(done)
+        }
+        return Data(hash.finalize())
+    }
 
     /// Sends a Mac file to the phone; returns the new item's handle.
     @discardableResult

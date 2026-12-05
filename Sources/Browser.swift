@@ -34,6 +34,8 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     private(set) var folder: URL?
     /// A phone shown in this tab instead of a folder (elxphone://<registry id>).
     private var phoneView: PhoneView?
+    private let toolsBar = ToolsBar()
+    private var toolsBarHeight: NSLayoutConstraint!
     private var phoneURL: URL?
     /// Where this tab is: the phone, or the folder.
     private var location: URL? { phoneURL ?? folder }
@@ -253,19 +255,28 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         pane.translatesAutoresizingMaskIntoConstraints = true
         duo.addSubview(pane)
         compareBar.isHidden = true
-        for v in [menuBar, compareBar, duo] as [NSView] {
+        for v in [menuBar, toolsBar, compareBar, duo] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
         }
         menuBarHeight = menuBar.heightAnchor.constraint(equalToConstant: Settings.shared.showMenuBar ? 26 : 0)
         menuBar.isHidden = !Settings.shared.showMenuBar
+        NotificationCenter.default.addObserver(self, selector: #selector(applyToolsBar), name: Self.toolsBarToggled, object: nil)
         compareBarHeight = compareBar.heightAnchor.constraint(equalToConstant: 0)
+        let showTools = UserDefaults.standard.object(forKey: "showToolsBar") as? Bool ?? true
+        toolsBarHeight = toolsBar.heightAnchor.constraint(equalToConstant: showTools ? ToolsBar.height : ToolsBar.closedHeight)
+        toolsBar.isOpen = showTools
+        toolsBar.onToggle = { [weak self] in self?.toggleTools(nil) }
         NSLayoutConstraint.activate([
             menuBar.topAnchor.constraint(equalTo: root.topAnchor),
             menuBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             menuBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             menuBarHeight,
-            compareBar.topAnchor.constraint(equalTo: menuBar.bottomAnchor),
+            toolsBar.topAnchor.constraint(equalTo: menuBar.bottomAnchor),
+            toolsBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            toolsBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            toolsBarHeight,
+            compareBar.topAnchor.constraint(equalTo: toolsBar.bottomAnchor),
             compareBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             compareBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             compareBarHeight,
@@ -617,6 +628,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         static let terminal = NSToolbarItem.Identifier("terminal")
         static let sideBySide = NSToolbarItem.Identifier("sideBySide"), compare = NSToolbarItem.Identifier("compare")
         static let swipe = NSToolbarItem.Identifier("swipeSort")
+        static let tools = NSToolbarItem.Identifier("tools")
     }
 
     private func buildToolbar() {
@@ -634,14 +646,19 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
                 toolbar.insertItem(withItemIdentifier: Item.swipe, at: after.map { $0 + 1 } ?? toolbar.items.count)
             }
         }
+        // The same for the Tools button, first in the row.
+        if !UserDefaults.standard.bool(forKey: "toolbarAddedTools") {
+            UserDefaults.standard.set(true, forKey: "toolbarAddedTools")
+            if !toolbar.items.contains(where: { $0.itemIdentifier == Item.tools }) { toolbar.insertItem(withItemIdentifier: Item.tools, at: 0) }
+        }
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Item.back, Item.forward, Item.up, Item.refresh, Item.address, Item.sideBySide, Item.compare, Item.swipe, Item.preview, Item.search]
+        [Item.tools, Item.back, Item.forward, Item.up, Item.refresh, Item.address, Item.sideBySide, Item.compare, Item.swipe, Item.preview, Item.search]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Item.back, Item.forward, Item.up, Item.refresh, Item.address, Item.search, Item.newFolder, Item.cut, Item.copy,
+        [Item.tools, Item.back, Item.forward, Item.up, Item.refresh, Item.address, Item.search, Item.newFolder, Item.cut, Item.copy,
          Item.paste, Item.delete, Item.view, Item.preview, Item.hidden, Item.terminal, Item.sideBySide, Item.compare, Item.swipe, .space, .flexibleSpace]
     }
 
@@ -674,6 +691,10 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         case Item.sideBySide: return button("Side by Side", "rectangle.split.2x1", #selector(toggleSideBySide(_:)))
         case Item.compare: return button("Compare Folders", "arrow.left.arrow.right", #selector(compareFolders(_:)))
         case Item.swipe: return button("Sort Files (swipe to keep or trash)", "rectangle.stack", #selector(swipeSort(_:)))
+        case Item.tools:
+            let item = button("Tools", "square.grid.2x2.fill", #selector(toggleTools(_:)))
+            item.toolTip = "Show or hide the row of tools (⌃⌘T)"
+            return item
         case Item.address:
             let item = NSToolbarItem(itemIdentifier: id)
             item.label = "Address"
@@ -1035,7 +1056,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     @objc func compress(_ sender: Any?) {
         if phoneTakes(#selector(compress(_:))) { return }
         let urls = selection
-        guard !urls.isEmpty else { return }
+        guard !urls.isEmpty else { return showError("Select the files and folders to put in the ZIP first.") }
         do {
             Transfers.start(try Transfer.zipping(urls)) { [weak self] result in
                 if !result.errors.isEmpty { self?.showError(result.errors.joined(separator: "\n")) }
@@ -1043,6 +1064,52 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
                 self?.reload()
             }
         } catch { showError(error.localizedDescription) }
+    }
+
+    // MARK: Tools drawer
+
+    /// Shows or hides the row of tools in every window; remembered.
+    @objc func toggleTools(_ sender: Any?) {
+        let show = !(UserDefaults.standard.object(forKey: "showToolsBar") as? Bool ?? true)
+        UserDefaults.standard.set(show, forKey: "showToolsBar")
+        NotificationCenter.default.post(name: Self.toolsBarToggled, object: nil)
+    }
+    static let toolsBarToggled = Notification.Name("ElxplorerToolsBarToggled")
+
+    @objc private func applyToolsBar() {
+        guard host == nil, toolsBarHeight != nil else { return }
+        let show = UserDefaults.standard.object(forKey: "showToolsBar") as? Bool ?? true
+        if show { toolsBar.isOpen = true }
+        NSAnimationContext.runAnimationGroup({ c in
+            c.duration = 0.2
+            c.allowsImplicitAnimation = true
+            toolsBarHeight.animator().constant = show ? ToolsBar.height : ToolsBar.closedHeight
+            window?.contentView?.layoutSubtreeIfNeeded()
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated { if !show { self?.toolsBar.isOpen = false } }
+        })
+    }
+
+    private var firstPhone: UInt64? {
+        guard let id = PhoneWatcher.shared.devices.first?.id else {
+            showError("No Android phone is plugged in. Connect it with a USB cable, unlock it, and on the phone tap the USB notice and choose File transfer.")
+            return nil
+        }
+        return id
+    }
+
+    @objc func browsePhone(_ sender: Any?) {
+        if let id = firstPhone { showPhone(id) }
+    }
+
+    @objc func cleanUpPhone(_ sender: Any?) {
+        guard let id = firstPhone else { return }
+        if phoneURL != Self.phoneURL(id) { showPhone(id) }
+        phoneView?.cleanWhenReady()
+    }
+
+    @objc func elconvoFromTools(_ sender: Any?) {
+        if !elconvoWheel() { showError("Select the files to convert first.") }
     }
 
     /// Go through this folder's files one card at a time: keep or send to the Trash.

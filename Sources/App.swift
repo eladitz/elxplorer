@@ -61,6 +61,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MailReader.show(URL(fileURLWithPath: args[i + 2]))
             return
         }
+        // `--snapshot-phone-clean out.png`: Clean Up for the first phone, after the scan, one picture per tab
+        // (out.png-0.png …). Only looks: nothing on the phone is changed.
+        if let i = args.firstIndex(of: "--snapshot-phone-clean"), i + 1 < args.count {
+            func draw(_ window: NSWindow?, _ path: String) {
+                guard let frame = window?.contentView?.superview, let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { return }
+                frame.cacheDisplay(in: frame.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+            }
+            PhoneCleaner.snapshotDone = { c in
+                for tab in 0..<4 { c.showTab(tab); draw(c.window, args[i + 1] + "-\(tab).png") }
+                exit(0)
+            }
+            let browser = newWindow(Home.url)
+            browser.cleanUpPhone(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 600) {
+                draw(NSApp.windows.first { $0.title.hasPrefix("Clean Up") } ?? browser.window, args[i + 1] + "-timeout.png")
+                exit(0)
+            }
+            return
+        }
+        // `--snapshot-tools out.png`: a window with the Tools drawer open.
+        if let i = args.firstIndex(of: "--snapshot-tools"), i + 1 < args.count {
+            let browser = newWindow(Home.url)
+            browser.window?.setContentSize(NSSize(width: 1100, height: 760))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                if let frame = browser.window?.contentView?.superview, let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) {
+                    frame.cacheDisplay(in: frame.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+                }
+                exit(0)
+            }
+            return
+        }
         // `--snapshot-phone out.png [Folder/Sub]`: a window showing the first plugged-in phone, opened at that folder.
         if let i = args.firstIndex(of: "--snapshot-phone"), i + 1 < args.count {
             PhoneView.snapshotWalk = i + 2 < args.count ? args[i + 2].split(separator: "/").map(String.init) : []
@@ -325,9 +358,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func uninstallApps(_ sender: Any?) { Uninstaller.show() }
     @objc func cleanUp(_ sender: Any?) { Cleaner.show() }
     @objc func openMailbox(_ sender: Any?) { MailReader.choose() }
-    @objc func toggleQuickShare(_ sender: NSMenuItem) {
+    @objc func toggleQuickShare(_ sender: Any?) {
         QuickShare.shared.enabled.toggle()
-        sender.state = QuickShare.shared.enabled ? .on : .off
+        let on = QuickShare.shared.enabled
+        for menu in NSApp.mainMenu?.items.compactMap(\.submenu) ?? [] {
+            for item in menu.items where item.action == #selector(toggleQuickShare(_:)) { item.state = on ? .on : .off }
+        }
+        NotificationCenter.default.post(name: Tools.changed, object: nil)
     }
     @objc func checkForUpdates(_ sender: Any?) { Task { await Updater.check(manual: true) } }
 
@@ -476,6 +513,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Downloads", #selector(Browser.goDownloads(_:)), "l", [.command, .option]),
             item("Applications", #selector(Browser.goApplications(_:)), "a", [.command, .shift]),
         ]).items.filter { $0.keyEquivalent == "g" }.forEach { $0.isAlternate = false; $0.isHidden = true }
+        let toolsHolder = NSMenuItem()
+        toolsHolder.submenu = Tools.menu()
+        main.addItem(toolsHolder)
         let windowMenu = menu("Window", [
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
             item("Zoom", #selector(NSWindow.performZoom(_:))),

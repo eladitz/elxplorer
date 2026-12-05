@@ -72,6 +72,11 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     let info: MTPDeviceInfo
     private var device: MTPDevice?
     private var storage: MTPStorage?
+    private var cleanPending = false
+    /// Clean Up from the Tools drawer: right away if the phone is ready, else as soon as it is.
+    func cleanWhenReady() {
+        if device != nil, storage != nil { cleanUp() } else { cleanPending = true }
+    }
     private var storages: [MTPStorage] = []
     /// The folders from the storage's top down to the one shown; empty = the top.
     private var path: [MTPObject] = []
@@ -138,6 +143,7 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             labelled("Send to Phone…", "arrow.up.to.line", #selector(sendToPhone)),
             labelled("New Folder", "folder.badge.plus", #selector(newFolder)),
             labelled("Delete", "trash", #selector(deleteSelection)),
+            labelled("Clean Up Phone…", "sparkles", #selector(cleanUp)),
             NSView(), storagePopup, filter,   // back, up and the path are the tab's own toolbar and address bar
         ])
         actions.spacing = 6
@@ -277,6 +283,7 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         storagePopup.isHidden = list.count < 2
         storage = first
         navigate([], record: false)
+        if cleanPending { cleanPending = false; cleanUp() }
     }
 
     private func recheckStorage() {
@@ -331,14 +338,29 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         guard let d = device else { return }
         device = nil
         if busy { d.cancel() }
-        if let s = Self.sessions[info.id], s.device === d {
-            if s.users <= 1 {
-                Self.sessions[info.id] = nil
-                d.queue.async { d.close() }
-            } else {
-                Self.sessions[info.id]?.users -= 1
-            }
+        Self.giveBack(info.id, d)
+    }
+
+    /// Borrow the open connection (the phone cleaner does): one more user, so it stays open until given back.
+    static func borrow(_ id: UInt64) -> MTPDevice? {
+        guard let s = sessions[id] else { return nil }
+        sessions[id]?.users += 1
+        return s.device
+    }
+
+    static func giveBack(_ id: UInt64, _ d: MTPDevice) {
+        guard let s = sessions[id], s.device === d else { return }
+        if s.users <= 1 {
+            sessions[id] = nil
+            d.queue.async { d.close() }
+        } else {
+            sessions[id]?.users -= 1
         }
+    }
+
+    @objc func cleanUp() {
+        guard device != nil, let storage else { return }
+        PhoneCleaner.show(info, storage: storage)
     }
 
     // MARK: Browsing
