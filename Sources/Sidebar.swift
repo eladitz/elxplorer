@@ -30,7 +30,7 @@ enum FinderFavorites {
 }
 
 final class SidebarEntry: NSObject {
-    enum Kind { case section, folder, volume, search(SavedSearch) }
+    enum Kind { case section, folder, volume, search(SavedSearch), phone(UInt64) }
     let title: String
     let icon: NSImage?
     let url: URL?
@@ -95,6 +95,9 @@ final class Sidebar: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
         NotificationCenter.default.addObserver(forName: Settings.changed, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.reload() }
         }
+        NotificationCenter.default.addObserver(forName: PhoneWatcher.changed, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reload() }
+        }
         // Coming back from Finder: pick up favourites added or removed there, and fresh drive space.
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.reload() }
@@ -148,6 +151,14 @@ final class Sidebar: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
                 entry.subtitle = "\(Self.short(drive.free)) free of \(Self.short(drive.total))"
                 entry.usedFraction = drive.usedFraction
             }
+            mac.children.append(entry)
+        }
+
+        // Phones and cameras plugged in by USB (they aren't drives: each opens in a window of its own).
+        for phone in PhoneWatcher.shared.devices {
+            let entry = SidebarEntry(phone.name, icon: NSImage(systemSymbolName: "smartphone", accessibilityDescription: nil)
+                                     ?? NSImage(systemSymbolName: "iphone", accessibilityDescription: nil), kind: .phone(phone.id))
+            entry.tooltip = "\(phone.name), plugged in by USB. Opens in its own window."
             mac.children.append(entry)
         }
 

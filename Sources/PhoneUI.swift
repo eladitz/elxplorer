@@ -1,0 +1,1010 @@
+// Phones and cameras plugged in by USB: the sidebar lists them (PhoneWatcher) and each opens in a window of its
+// own (PhoneWindow) to browse, copy or move to the Mac, send from the Mac, rename and delete. MTP.swift speaks
+// to the phone; every phone call runs on the device's own serial queue, never on the main thread.
+
+import AppKit
+import IOKit
+import UniformTypeIdentifiers
+
+// MARK: Plugged-in devices
+
+@MainActor
+final class PhoneWatcher {
+    static let shared = PhoneWatcher()
+    static let changed = Notification.Name("PhoneWatcher.changed")
+    private(set) var devices: [MTPDeviceInfo] = []
+    private var port: IONotificationPortRef?
+    private var iterators: [io_iterator_t] = []
+
+    private init() {
+        devices = MTPDeviceInfo.scan()
+        guard ProcessInfo.processInfo.environment["ELX_DEMO"] == nil, let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        self.port = port
+        IONotificationPortSetDispatchQueue(port, .main)
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        let callback: IOServiceMatchingCallback = { refcon, iterator in
+            while case let s = IOIteratorNext(iterator), s != 0 { IOObjectRelease(s) }   // drain, which also re-arms
+            let watcher = Unmanaged<PhoneWatcher>.fromOpaque(refcon!).takeUnretainedValue()
+            MainActor.assumeIsolated { watcher.rescan() }
+        }
+        for type in [kIOFirstMatchNotification, kIOTerminatedNotification] {
+            var it: io_iterator_t = 0
+            if IOServiceAddMatchingNotification(port, type, MTPDeviceInfo.matching(), callback, me, &it) == KERN_SUCCESS {
+                while case let s = IOIteratorNext(it), s != 0 { IOObjectRelease(s) }
+                iterators.append(it)
+            }
+        }
+    }
+
+    private func rescan() {
+        // The phone re-plugs itself when you switch its USB mode; give the registry a moment to settle.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [self] in
+            let now = MTPDeviceInfo.scan()
+            let gone = devices.filter { d in !now.contains { $0.id == d.id } }
+            devices = now
+            gone.forEach { PhoneWindow.unplugged($0.id) }
+            NotificationCenter.default.post(name: Self.changed, object: nil)
+        }
+    }
+}
+
+// MARK: The window
+
+@MainActor
+final class PhoneWindow: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate,
+                         NSFilePromiseProviderDelegate, NSSearchFieldDelegate, NSMenuDelegate, NSTextFieldDelegate {
+    private static var windows: [UInt64: PhoneWindow] = [:]
+    /// `--snapshot-phone`: folder names to open one after another once the phone answers.
+    static var snapshotWalk: [String] = []
+    static var snapshotDone: ((PhoneWindow) -> Void)?
+    static var first: PhoneWindow? { windows.values.first }
+
+    static func show(_ id: UInt64) {
+        if let w = windows[id] { w.window?.makeKeyAndOrderFront(nil); return }
+        guard let info = PhoneWatcher.shared.devices.first(where: { $0.id == id }) ?? MTPDeviceInfo.scan().first(where: { $0.id == id }) else { return }
+        let w = PhoneWindow(info)
+        windows[id] = w
+        w.showWindow(nil)
+        w.connect()
+    }
+
+    static func unplugged(_ id: UInt64) { windows[id]?.lost() }
+
+    private let info: MTPDeviceInfo
+    private var device: MTPDevice?
+    private var storage: MTPStorage?
+    private var storages: [MTPStorage] = []
+    /// The folders from the storage's top down to the one shown; empty = the top.
+    private var path: [MTPObject] = []
+    private var history: [[MTPObject]] = []
+    private var items: [MTPObject] = []
+    private var shown: [MTPObject] = []
+    private var generation = 0
+    private var thumbs: [UInt32: NSImage] = [:]
+    private var thumbWanted: Set<UInt32> = []
+    private var busy = false
+    private var retry: Timer?
+
+    private let table = NSTableView()
+    private let pathLabel = NSTextField(labelWithString: "")
+    private let backButton = NSButton(), upButton = NSButton()
+    private let filter = NSSearchField()
+    private let status = NSTextField(labelWithString: "")
+    private let progress = NSProgressIndicator()
+    private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+    private let showButton = NSButton(title: "Show", target: nil, action: nil)
+    private var lastCopied: URL?
+    private let overlay = NSStackView()
+    private let overlayText = NSTextField(wrappingLabelWithString: "")
+    private let overlayButton = NSButton(title: "", target: nil, action: nil)
+    private let spinner = NSProgressIndicator()
+    private let storagePopup = NSPopUpButton()
+    private var actionButtons: [NSButton] = []
+
+    private init(_ info: MTPDeviceInfo) {
+        self.info = info
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.title = info.name
+        window.minSize = NSSize(width: 620, height: 360)
+        window.setFrameAutosaveName("PhoneWindow")
+        if window.frame.origin == .zero { window.center() }
+        super.init(window: window)
+        window.delegate = self
+        build()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    // MARK: Layout
+
+    private func build() {
+        guard let content = window?.contentView else { return }
+        func button(_ symbol: String, _ tip: String, _ action: Selector) -> NSButton {
+            let b = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: tip)!, target: self, action: action)
+            b.bezelStyle = .texturedRounded
+            b.toolTip = tip
+            return b
+        }
+        func labelled(_ title: String, _ symbol: String, _ action: Selector) -> NSButton {
+            let b = NSButton(title: title, image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil)!, target: self, action: action)
+            b.bezelStyle = .texturedRounded
+            b.imagePosition = .imageLeading
+            actionButtons.append(b)
+            return b
+        }
+        backButton.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back")
+        backButton.bezelStyle = .texturedRounded; backButton.target = self; backButton.action = #selector(goBack); backButton.toolTip = "Back (⌘[)"
+        upButton.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: "Up")
+        upButton.bezelStyle = .texturedRounded; upButton.target = self; upButton.action = #selector(goUp); upButton.toolTip = "Up one folder (⌘↑)"
+        pathLabel.lineBreakMode = .byTruncatingHead
+        pathLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        storagePopup.target = self
+        storagePopup.action = #selector(storageChosen)
+        storagePopup.isHidden = true
+        filter.placeholderString = "Filter"
+        filter.delegate = self
+        filter.widthAnchor.constraint(equalToConstant: 160).isActive = true
+
+        let top = NSStackView(views: [backButton, upButton, storagePopup, pathLabel, NSView(), button("arrow.clockwise", "Refresh (⌘R)", #selector(refresh)), filter])
+        top.spacing = 6
+        let actions = NSStackView(views: [
+            labelled("Copy to Mac…", "arrow.down.to.line", #selector(copyToMac)),
+            labelled("Move to Mac…", "arrow.down.doc", #selector(moveToMac)),
+            labelled("Send to Phone…", "arrow.up.to.line", #selector(sendToPhone)),
+            labelled("New Folder", "folder.badge.plus", #selector(newFolder)),
+            labelled("Delete", "trash", #selector(deleteSelection)),
+        ])
+        actions.spacing = 6
+
+        for (id, title, width) in [("name", "Name", 360.0), ("date", "Date modified", 170.0), ("size", "Size", 90.0), ("kind", "Type", 140.0)] {
+            let c = NSTableColumn(identifier: .init(id))
+            c.title = title
+            c.width = width
+            c.sortDescriptorPrototype = NSSortDescriptor(key: id, ascending: id == "name")
+            table.addTableColumn(c)
+        }
+        table.sortDescriptors = [NSSortDescriptor(key: "name", ascending: true)]
+        table.rowHeight = 30
+        table.allowsMultipleSelection = true
+        table.usesAlternatingRowBackgroundColors = true
+        table.style = .fullWidth
+        table.dataSource = self
+        table.delegate = self
+        table.target = self
+        table.doubleAction = #selector(openClicked)
+        table.menu = NSMenu()
+        table.menu?.delegate = self
+        table.registerForDraggedTypes([.fileURL])
+        table.setDraggingSourceOperationMask(.copy, forLocal: false)
+        let scroll = NSScrollView()
+        scroll.documentView = table
+        scroll.hasVerticalScroller = true
+
+        progress.style = .bar
+        progress.isIndeterminate = false
+        progress.isHidden = true
+        progress.widthAnchor.constraint(equalToConstant: 180).isActive = true
+        cancelButton.target = self; cancelButton.action = #selector(cancelTransfer); cancelButton.isHidden = true
+        cancelButton.bezelStyle = .rounded; cancelButton.controlSize = .small
+        showButton.target = self; showButton.action = #selector(showCopied); showButton.isHidden = true
+        showButton.bezelStyle = .rounded; showButton.controlSize = .small
+        status.lineBreakMode = .byTruncatingMiddle
+        status.textColor = .secondaryLabelColor
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let bottom = NSStackView(views: [status, showButton, NSView(), progress, cancelButton])
+        bottom.spacing = 8
+
+        spinner.style = .spinning
+        spinner.controlSize = .regular
+        overlayText.alignment = .center
+        overlayText.font = .systemFont(ofSize: 14)
+        overlayText.textColor = .secondaryLabelColor
+        overlayText.preferredMaxLayoutWidth = 420
+        overlayButton.bezelStyle = .rounded
+        overlayButton.target = self
+        overlayButton.action = #selector(overlayAction)
+        overlay.orientation = .vertical
+        overlay.spacing = 14
+        overlay.alignment = .centerX
+        overlay.setViews([spinner, overlayText, overlayButton], in: .center)
+
+        for v in [top, actions, scroll, bottom, overlay] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            top.topAnchor.constraint(equalTo: content.topAnchor, constant: 10),
+            top.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            top.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            actions.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 8),
+            actions.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            scroll.topAnchor.constraint(equalTo: actions.bottomAnchor, constant: 8),
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            bottom.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 6),
+            bottom.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            bottom.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            bottom.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
+            overlay.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            overlay.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
+            overlay.widthAnchor.constraint(lessThanOrEqualToConstant: 440),
+        ])
+        updateButtons()
+    }
+
+    /// The message over the list: a spinner while waiting, or text and an optional button.
+    private func say(_ text: String?, spinning: Bool = false, button: String? = nil) {
+        overlay.isHidden = text == nil
+        overlayText.stringValue = text ?? ""
+        spinner.isHidden = !spinning
+        spinning ? spinner.startAnimation(nil) : spinner.stopAnimation(nil)
+        overlayButton.isHidden = button == nil
+        overlayButton.title = button ?? ""
+        table.alphaValue = text == nil ? 1 : 0.25
+    }
+
+    // MARK: Connecting
+
+    private enum Blocked { case none, owner(pid_t), locked }
+    private var blocked = Blocked.none
+
+    private func connect() {
+        retry?.invalidate()
+        say("Connecting to \(info.name)…", spinning: true)
+        let info = self.info
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let d = try MTPDevice(info)
+                let list = (try? d.queue.sync { try d.storages() }) ?? []
+                DispatchQueue.main.async { MainActor.assumeIsolated { self.connected(d, list) } }
+            } catch {
+                let owner = MTPDeviceInfo.scan().first { $0.id == info.id }?.owner
+                DispatchQueue.main.async { MainActor.assumeIsolated { self.failed(error, owner: owner) } }
+            }
+        }
+    }
+
+    private func connected(_ d: MTPDevice, _ list: [MTPStorage]) {
+        device = d
+        storages = list
+        guard let first = list.first else {
+            // Android lists no storage until the phone is unlocked and set to File transfer.
+            blocked = .locked
+            say("Unlock \(info.name).\nIf it still doesn't show its files, pull down the phone's notifications, tap the USB notice and choose File transfer.", spinning: true, button: "Try Again")
+            retry = Timer.scheduledTimer(withTimeInterval: 2, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.recheckStorage() }
+            }
+            return
+        }
+        blocked = .none
+        storagePopup.removeAllItems()
+        storagePopup.addItems(withTitles: list.map(\.name))
+        storagePopup.isHidden = list.count < 2
+        storage = first
+        window?.subtitle = d.model.isEmpty ? "" : "\(d.manufacturer) \(d.model)"
+        navigate([], record: false)
+    }
+
+    private func recheckStorage() {
+        guard let d = device else { return connect() }
+        d.queue.async {
+            let list = (try? d.storages()) ?? []
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.connected(d, list) } }
+        }
+    }
+
+    private func failed(_ error: Error, owner: String?) {
+        if let owner, let pid = owner.split(separator: ",").first?.split(separator: " ").last.flatMap({ pid_t($0) }) {
+            blocked = .owner(pid)
+            let name = MTPDevice.ownerName(owner)
+            say("\(name) is using \(info.name), and only one app can at a time.", button: "Quit \(name)")
+        } else {
+            blocked = .none
+            say(error.localizedDescription, button: "Try Again")
+        }
+    }
+
+    @objc private func overlayAction() {
+        if case .owner(let pid) = blocked {
+            NSRunningApplication(processIdentifier: pid)?.terminate()
+            say("Waiting for it to quit…", spinning: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { MainActor.assumeIsolated { self.connect() } }
+        } else if case .locked = blocked {
+            recheckStorage()
+        } else {
+            connect()
+        }
+    }
+
+    private func lost() {
+        retry?.invalidate()
+        device = nil
+        items = []; shown = []
+        table.reloadData()
+        say("\(info.name) was unplugged.")
+        overlayButton.isHidden = true
+        updateButtons()
+        endTransfer(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        retry?.invalidate()
+        if let d = device { d.cancel(); d.queue.async { d.close() } }
+        Self.windows[info.id] = nil
+    }
+
+    // MARK: Browsing
+
+    private var folderHandle: UInt32 { path.last?.handle ?? 0xFFFFFFFF }
+
+    private func navigate(_ to: [MTPObject], record: Bool = true) {
+        guard let d = device, let storage else { return }
+        if record { history.append(path) }
+        path = to
+        generation += 1
+        let gen = generation
+        thumbs = [:]; thumbWanted = []
+        items = []; shown = []
+        table.reloadData()
+        updatePath()
+        say("Reading \(to.last?.name ?? storage.name)…", spinning: true)
+        let parent = folderHandle
+        d.queue.async {
+            let result = Result { try d.list(storage: storage.id, parent: parent) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard gen == self.generation else { return }
+                    switch result {
+                    case .success(let list):
+                        self.items = list.filter { !$0.name.hasPrefix(".") || Settings.shared.showHidden }
+                        self.say(nil)
+                        self.applySort()
+                        if !Self.snapshotWalk.isEmpty {
+                            let next = Self.snapshotWalk.removeFirst()
+                            if let o = self.items.first(where: { $0.name == next }) { self.navigate(self.path + [o]) }
+                        } else if let done = Self.snapshotDone {
+                            Self.snapshotDone = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { MainActor.assumeIsolated { done(self) } }
+                        }
+                    case .failure(let e):
+                        self.say(e.localizedDescription, button: "Try Again")
+                        self.blocked = .locked
+                    }
+                }
+            }
+        }
+    }
+
+    private func updatePath() {
+        pathLabel.stringValue = ([storage?.name ?? info.name] + path.map(\.name)).joined(separator: "  ›  ")
+        backButton.isEnabled = !history.isEmpty
+        upButton.isEnabled = !path.isEmpty
+        updateButtons()
+    }
+
+    @objc private func goBack() { if let last = history.popLast() { navigate(last, record: false) } }
+    @objc private func goUp() { if !path.isEmpty { navigate(Array(path.dropLast())) } }
+    @objc private func refresh() { if device == nil { connect() } else { navigate(path, record: false) } }
+
+    @objc private func storageChosen() {
+        let i = storagePopup.indexOfSelectedItem
+        guard storages.indices.contains(i) else { return }
+        storage = storages[i]
+        history = []
+        navigate([], record: false)
+    }
+
+    private func applySort() {
+        let key = table.sortDescriptors.first?.key ?? "name"
+        let ascending = table.sortDescriptors.first?.ascending ?? true
+        let text = filter.stringValue.trimmingCharacters(in: .whitespaces)
+        shown = items.filter { text.isEmpty || $0.name.localizedCaseInsensitiveContains(text) }.sorted { a, b in
+            if a.isFolder != b.isFolder { return a.isFolder }
+            let order: ComparisonResult
+            switch key {
+            case "date": order = (a.modified ?? .distantPast).compare(b.modified ?? .distantPast)
+            case "size": order = a.size == b.size ? .orderedSame : (a.size < b.size ? .orderedAscending : .orderedDescending)
+            case "kind": order = Self.kind(a).localizedStandardCompare(Self.kind(b))
+            default: order = .orderedSame
+            }
+            if order != .orderedSame { return ascending ? order == .orderedAscending : order == .orderedDescending }
+            let byName = a.name.localizedStandardCompare(b.name)
+            return key == "name" && !ascending ? byName == .orderedDescending : byName == .orderedAscending
+        }
+        table.reloadData()
+        updateStatus()
+    }
+
+    func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) { applySort() }
+    func controlTextDidChange(_ obj: Notification) { if obj.object as? NSSearchField === filter { applySort() } }
+
+    private func updateStatus() {
+        guard progress.isHidden else { return }
+        var parts = ["\(shown.count) item\(shown.count == 1 ? "" : "s")"]
+        let chosen = selected
+        if !chosen.isEmpty {
+            let bytes = chosen.filter { !$0.isFolder }.reduce(UInt64(0)) { $0 + $1.size }
+            parts.append("\(chosen.count) selected" + (bytes > 0 ? " (\(Format.size(Int64(bytes))))" : ""))
+        }
+        if let storage, storage.capacity > 0 {
+            parts.append("\(Format.size(Int64(storage.free))) free of \(Format.size(Int64(storage.capacity)))")
+        }
+        status.stringValue = parts.joined(separator: "   ·   ")
+    }
+
+    private var selected: [MTPObject] { table.selectedRowIndexes.compactMap { shown.indices.contains($0) ? shown[$0] : nil } }
+    /// What a command acts on: the selection, or the clicked row when right-clicking outside it.
+    private var targets: [MTPObject] {
+        let clicked = table.clickedRow
+        if clicked >= 0, !table.selectedRowIndexes.contains(clicked), shown.indices.contains(clicked) { return [shown[clicked]] }
+        return selected
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) { updateStatus(); updateButtons() }
+
+    private func updateButtons() {
+        let ready = device != nil && storage != nil && !busy
+        for b in actionButtons {
+            switch b.action {
+            case #selector(copyToMac), #selector(moveToMac), #selector(deleteSelection): b.isEnabled = ready && !selected.isEmpty
+            default: b.isEnabled = ready
+            }
+        }
+    }
+
+    // MARK: Rows
+
+    func numberOfRows(in tableView: NSTableView) -> Int { shown.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard let column = tableColumn, shown.indices.contains(row) else { return nil }
+        let o = shown[row]
+        let id = column.identifier
+        if id.rawValue == "name" {
+            let cell = tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView ?? {
+                let c = NSTableCellView()
+                c.identifier = id
+                let image = NSImageView()
+                image.imageScaling = .scaleProportionallyUpOrDown
+                let text = NSTextField(labelWithString: "")
+                text.lineBreakMode = .byTruncatingMiddle
+                text.isEditable = true
+                text.delegate = self
+                text.focusRingType = .none
+                c.imageView = image; c.textField = text
+                for v in [image, text] { v.translatesAutoresizingMaskIntoConstraints = false; c.addSubview(v) }
+                NSLayoutConstraint.activate([
+                    image.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 2),
+                    image.centerYAnchor.constraint(equalTo: c.centerYAnchor),
+                    image.widthAnchor.constraint(equalToConstant: 26), image.heightAnchor.constraint(equalToConstant: 26),
+                    text.leadingAnchor.constraint(equalTo: image.trailingAnchor, constant: 8),
+                    text.trailingAnchor.constraint(equalTo: c.trailingAnchor, constant: -4),
+                    text.centerYAnchor.constraint(equalTo: c.centerYAnchor),
+                ])
+                return c
+            }()
+            cell.textField?.stringValue = o.name
+            cell.imageView?.image = thumbs[o.handle] ?? Self.icon(o)
+            if thumbs[o.handle] == nil, o.isImage || o.isVideo { wantThumb(o.handle) }
+            return cell
+        }
+        let text: String
+        switch id.rawValue {
+        case "date": text = o.modified.map { Self.dateFormat.string(from: $0) } ?? ""
+        case "size": text = o.isFolder ? "" : Format.size(Int64(o.size))
+        default: text = Self.kind(o)
+        }
+        let cell = tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView ?? {
+            let c = NSTableCellView()
+            c.identifier = id
+            let l = NSTextField(labelWithString: "")
+            l.textColor = .secondaryLabelColor
+            l.lineBreakMode = .byTruncatingTail
+            l.translatesAutoresizingMaskIntoConstraints = false
+            c.addSubview(l)
+            c.textField = l
+            NSLayoutConstraint.activate([l.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 2),
+                                         l.trailingAnchor.constraint(equalTo: c.trailingAnchor, constant: -4),
+                                         l.centerYAnchor.constraint(equalTo: c.centerYAnchor)])
+            return c
+        }()
+        cell.textField?.alignment = id.rawValue == "size" ? .right : .left
+        cell.textField?.stringValue = text
+        return cell
+    }
+
+    private static let dateFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return f
+    }()
+
+    private static func kind(_ o: MTPObject) -> String {
+        if o.isFolder { return "Folder" }
+        return UTType(filenameExtension: o.ext)?.localizedDescription?.capitalizedFirst ?? (o.ext.isEmpty ? "File" : o.ext.uppercased() + " file")
+    }
+
+    private static func icon(_ o: MTPObject) -> NSImage {
+        if o.isFolder { return Icons.forType(UTType.folder.identifier) }
+        return NSWorkspace.shared.icon(for: UTType(filenameExtension: o.ext) ?? .data)
+    }
+
+    /// Thumbnails come from the phone one at a time, only for rows that get drawn.
+    private func wantThumb(_ handle: UInt32) {
+        guard let d = device, !thumbWanted.contains(handle) else { return }
+        thumbWanted.insert(handle)
+        let gen = generation
+        d.queue.async {
+            let data = try? d.thumbnail(handle)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard gen == self.generation, let data, let image = NSImage(data: data) else { return }
+                    self.thumbs[handle] = image
+                    if let row = self.shown.firstIndex(where: { $0.handle == handle }),
+                       let cell = self.table.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSTableCellView {
+                        cell.imageView?.image = image
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Opening
+
+    @objc private func openClicked() {
+        let row = table.clickedRow
+        guard row >= 0, shown.indices.contains(row) else { return }
+        open(shown[row])
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        switch (event.keyCode, mods.contains(.command)) {
+        case (36, false), (76, false): if selected.count == 1 { open(selected[0]) } else { super.keyDown(with: event) }   // Return
+        case (125, true): if selected.count == 1 { open(selected[0]) }                                                    // ⌘↓
+        case (126, true): goUp()                                                                                         // ⌘↑
+        case (51, true), (117, _): deleteSelection()                                                                     // ⌘⌫, Delete
+        case (33, true): goBack()                                                                                        // ⌘[
+        case (15, true): refresh()                                                                                       // ⌘R
+        default: super.keyDown(with: event)
+        }
+    }
+
+    private func open(_ o: MTPObject) {
+        if o.isFolder { return navigate(path + [o]) }
+        // A file: copy it to a cache folder and open it with its usual app.
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("com.itzkin.elxplorer/Phone/\(o.handle)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        let target = cache.appendingPathComponent(o.name)
+        if let size = try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize, UInt64(size) == o.size {
+            NSWorkspace.shared.open(target)
+            return
+        }
+        run("Opening \(o.name)", total: o.size) { d, step in
+            try d.download(o, to: target) { step($0) }
+            return { NSWorkspace.shared.open(target) }
+        }
+    }
+
+    // MARK: Transfers
+
+    private var transferStart = Date()
+
+    /// Runs `work` on the device's queue with the progress bar showing; `step` reports bytes done in this job.
+    /// `work` returns what to do on the main thread when it finished.
+    private func run(_ title: String, total: UInt64, _ work: @escaping (MTPDevice, @escaping (UInt64) -> Void) throws -> (() -> Void)?) {
+        guard let d = device, !busy else { return }
+        busy = true
+        d.resetCancel()
+        updateButtons()
+        progress.isHidden = false
+        progress.isIndeterminate = total == 0
+        progress.doubleValue = 0
+        progress.maxValue = Double(max(total, 1))
+        if total == 0 { progress.startAnimation(nil) }
+        cancelButton.isHidden = false
+        showButton.isHidden = true
+        status.stringValue = title + "…"
+        transferStart = Date()
+        var lastShown = Date.distantPast
+        let step: (UInt64) -> Void = { done in
+            let now = Date()
+            guard now.timeIntervalSince(lastShown) > 0.1 else { return }
+            lastShown = now
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.progress.doubleValue = Double(done)
+                    let seconds = max(Date().timeIntervalSince(self.transferStart), 0.1)
+                    let rate = Double(done) / seconds
+                    var text = "\(title)…  \(Format.size(Int64(done))) of \(Format.size(Int64(total)))"
+                    if rate > 0, total > done { text += "  ·  \(Self.remaining(Double(total - done) / rate)) left" }
+                    self.status.stringValue = text
+                }
+            }
+        }
+        d.queue.async {
+            let result = Result { try work(d, step) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    switch result {
+                    case .success(let then): self.endTransfer(nil); then?()
+                    case .failure(let e): self.endTransfer(e)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func remaining(_ s: Double) -> String {
+        s < 60 ? "\(Int(s.rounded(.up))) s" : s < 3600 ? "\(Int((s / 60).rounded(.up))) min" : String(format: "%.1f h", s / 3600)
+    }
+
+    private func endTransfer(_ error: Error?) {
+        busy = false
+        progress.isHidden = true
+        progress.stopAnimation(nil)
+        cancelButton.isHidden = true
+        updateButtons()
+        updateStatus()
+        if let error, (error as? MTPError)?.message != MTPError.cancelled.message, window?.isVisible == true {
+            let alert = NSAlert()
+            alert.messageText = "That didn't finish"
+            alert.informativeText = error.localizedDescription
+            alert.beginSheetModal(for: window!)
+        }
+    }
+
+    @objc private func cancelTransfer() { device?.cancel(); status.stringValue = "Stopping…" }
+
+    /// Every file under the given items, with the folder path it goes in (on the Mac side).
+    private nonisolated static func expand(_ objects: [MTPObject], on d: MTPDevice, into folder: String = "") throws -> [(MTPObject, String)] {
+        var out: [(MTPObject, String)] = []
+        for o in objects {
+            if o.isFolder {
+                out.append((o, folder))
+                out += try expand(d.list(storage: o.storage, parent: o.handle), on: d, into: folder + o.name + "/")
+            } else {
+                out.append((o, folder))
+            }
+        }
+        return out
+    }
+
+    @objc private func copyToMac() { chooseMacFolder(move: false) }
+    @objc private func moveToMac() { chooseMacFolder(move: true) }
+
+    private func chooseMacFolder(move: Bool) {
+        let chosen = targets
+        guard !chosen.isEmpty, let window else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = move ? "Move Here" : "Copy Here"
+        panel.message = move ? "The items are copied here, checked, then deleted from \(info.name)." : "Copy to this folder"
+        panel.directoryURL = Settings.shared.phoneDestination ?? Home.url.appendingPathComponent("Downloads")
+        panel.beginSheetModal(for: window) { response in
+            MainActor.assumeIsolated {
+                guard response == .OK, let folder = panel.url else { return }
+                Settings.shared.phoneDestination = folder
+                self.copy(chosen, to: folder, move: move)
+            }
+        }
+    }
+
+    func copy(_ chosen: [MTPObject], to folder: URL, move: Bool, done: ((Bool) -> Void)? = nil) {
+        let total = chosen.filter { !$0.isFolder }.reduce(UInt64(0)) { $0 + $1.size }
+        let verb = move ? "Moving" : "Copying"
+        let title = chosen.count == 1 ? "\(verb) \(chosen[0].name)" : "\(verb) \(chosen.count) items"
+        run(title, total: total) { d, step in
+            var base: UInt64 = 0
+            var tops: [URL] = []
+            var made: [String: URL] = ["": folder]
+            var copiedFiles = 0
+            var finished: [UInt32] = []
+            for (o, sub) in try Self.expand(chosen, on: d) {
+                guard let parent = made[sub] else { continue }
+                if o.isFolder {
+                    let dir = FileOps.freeName(for: o.name, in: parent, copySuffix: false)
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    made[sub + o.name + "/"] = dir
+                    if sub.isEmpty { tops.append(dir) }
+                    continue
+                }
+                let target = FileOps.freeName(for: o.name, in: parent, copySuffix: false)
+                try d.download(o, to: target) { step(base + $0) }
+                let size = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(UInt64.init) ?? 0
+                guard size == o.size else { throw MTPError(message: "\(o.name) arrived incomplete (\(size) of \(o.size) bytes). Nothing was deleted from the phone.") }
+                if let m = o.modified { try? FileManager.default.setAttributes([.modificationDate: m], ofItemAtPath: target.path) }
+                base += o.size
+                copiedFiles += 1
+                finished.append(o.handle)
+                if sub.isEmpty { tops.append(target) }
+            }
+            if move {
+                // Only after everything arrived whole: delete the top items (a folder takes its contents with it).
+                for o in chosen { try d.delete(o.handle) }
+            }
+            return {
+                self.lastCopied = tops.count == 1 ? tops[0] : folder
+                self.status.stringValue = "\(move ? "Moved" : "Copied") \(copiedFiles) file\(copiedFiles == 1 ? "" : "s") to \(folder.lastPathComponent)"
+                self.showButton.isHidden = false
+                if move {
+                    let gone = Set(chosen.map(\.handle))
+                    self.items.removeAll { gone.contains($0.handle) }
+                    self.applySort()
+                    self.status.stringValue = "Moved \(copiedFiles) file\(copiedFiles == 1 ? "" : "s") to \(folder.lastPathComponent)"
+                }
+                done?(true)
+            }
+        }
+    }
+
+    @objc private func showCopied() {
+        guard let url = lastCopied else { return }
+        (NSApp.delegate as? AppDelegate)?.reveal(url)
+    }
+
+    @objc private func sendToPhone() {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Send"
+        panel.message = "Send to \(([storage?.name ?? info.name] + path.map(\.name)).joined(separator: " › "))"
+        panel.beginSheetModal(for: window) { response in
+            MainActor.assumeIsolated { if response == .OK { self.send(panel.urls, into: self.path.last) } }
+        }
+    }
+
+    /// Sends Mac files and folders to a folder on the phone (nil = the folder shown).
+    private func send(_ urls: [URL], into target: MTPObject?) {
+        guard let storage else { return }
+        let fm = FileManager.default
+        var files: [(URL, String)] = []   // every item with its folder path relative to the drop
+        for url in urls {
+            files.append((url, ""))
+            if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+               let walker = fm.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+                let base = url.deletingLastPathComponent().path
+                for case let item as URL in walker {
+                    let rel = String(item.deletingLastPathComponent().path.dropFirst(base.count + 1)) + "/"
+                    files.append((item, rel))
+                }
+            }
+        }
+        let total = files.reduce(UInt64(0)) { $0 + UInt64((try? $1.0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        let parentHandle = target?.handle ?? folderHandle
+        let showing = target == nil
+        let title = urls.count == 1 ? "Sending \(urls[0].lastPathComponent)" : "Sending \(urls.count) items"
+        let existingHere = Set(items.map { $0.name.lowercased() })
+        run(title, total: total) { d, step in
+            var base: UInt64 = 0
+            var folders: [String: UInt32] = ["": parentHandle]
+            var taken: [UInt32: Set<String>] = [:]
+            func names(in handle: UInt32) -> Set<String> {
+                if let t = taken[handle] { return t }
+                let t = handle == parentHandle && showing ? existingHere : Set(((try? d.list(storage: storage.id, parent: handle)) ?? []).map { $0.name.lowercased() })
+                taken[handle] = t
+                return t
+            }
+            var added: [UInt32] = []
+            for (url, sub) in files {
+                guard let parent = folders[sub] else { continue }
+                let name = Self.freeName(url.lastPathComponent, among: names(in: parent))
+                taken[parent, default: []].insert(name.lowercased())
+                let isFolder = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                let handle: UInt32
+                if isFolder {
+                    handle = try d.makeFolder(name, storage: storage.id, parent: parent)
+                    folders[sub + url.lastPathComponent + "/"] = handle
+                    taken[handle] = []
+                } else {
+                    handle = try d.upload(url, name: name, storage: storage.id, parent: parent) { step(base + $0) }
+                    base += UInt64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                }
+                if sub.isEmpty { added.append(handle) }
+            }
+            let objects = showing ? added.compactMap { try? d.object($0) } : []
+            return {
+                self.items += objects
+                self.applySort()
+                let rows = IndexSet(self.shown.indices.filter { i in objects.contains { $0.handle == self.shown[i].handle } })
+                self.table.selectRowIndexes(rows, byExtendingSelection: false)
+                if let first = rows.first { self.table.scrollRowToVisible(first) }
+                self.status.stringValue = "Sent \(files.count) item\(files.count == 1 ? "" : "s") to \(self.info.name)"
+            }
+        }
+    }
+
+    /// "photo.jpg" → "photo (2).jpg" when the name is taken (names on a phone are case-insensitive).
+    private nonisolated static func freeName(_ name: String, among taken: Set<String>) -> String {
+        guard taken.contains(name.lowercased()) else { return name }
+        let ext = (name as NSString).pathExtension, base = (name as NSString).deletingPathExtension
+        for n in 2... {
+            let candidate = "\(base) (\(n))" + (ext.isEmpty ? "" : ".\(ext)")
+            if !taken.contains(candidate.lowercased()) { return candidate }
+        }
+        return name
+    }
+
+    @objc private func newFolder() {
+        guard let d = device, let storage, !busy else { return }
+        let name = Self.freeName("New Folder", among: Set(items.map { $0.name.lowercased() }))
+        let parent = folderHandle
+        d.queue.async {
+            let result = Result { () -> MTPObject in let h = try d.makeFolder(name, storage: storage.id, parent: parent); return try d.object(h) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    switch result {
+                    case .success(let o):
+                        self.items.append(o)
+                        self.applySort()
+                        if let row = self.shown.firstIndex(where: { $0.handle == o.handle }) {
+                            self.table.selectRowIndexes([row], byExtendingSelection: false)
+                            self.table.scrollRowToVisible(row)
+                            self.table.editColumn(0, row: row, with: nil, select: true)
+                        }
+                    case .failure(let e): self.endTransfer(e)
+                    }
+                }
+            }
+        }
+    }
+
+    @objc private func deleteSelection() {
+        let chosen = targets
+        guard !chosen.isEmpty, let window, device != nil, !busy else { return }
+        let alert = NSAlert()
+        alert.messageText = chosen.count == 1 ? "Delete “\(chosen[0].name)” from \(info.name)?" : "Delete \(chosen.count) items from \(info.name)?"
+        alert.informativeText = "This can't be undone: a phone has no Trash to restore from." + (chosen.contains { $0.isFolder } ? " Folders are deleted with everything in them." : "")
+        alert.addButton(withTitle: "Delete")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons[0].hasDestructiveAction = true
+        alert.beginSheetModal(for: window) { response in
+            MainActor.assumeIsolated {
+                guard response == .alertFirstButtonReturn else { return }
+                self.run(chosen.count == 1 ? "Deleting \(chosen[0].name)" : "Deleting \(chosen.count) items", total: 0) { d, _ in
+                    var gone: Set<UInt32> = []
+                    var failure: Error?
+                    for o in chosen {
+                        do { try d.delete(o.handle); gone.insert(o.handle) } catch { failure = error }
+                    }
+                    if let failure, gone.isEmpty { throw failure }
+                    return {
+                        self.items.removeAll { gone.contains($0.handle) }
+                        self.applySort()
+                        if let failure { self.endTransfer(failure) }
+                    }
+                }
+            }
+        }
+    }
+
+    // Rename: edit the name in place.
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField, field !== filter else { return }
+        let row = table.row(for: field)
+        guard shown.indices.contains(row), let d = device else { return }
+        let o = shown[row]
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != o.name, !name.contains("/") else { field.stringValue = o.name; return }
+        d.queue.async {
+            let result = Result { try d.rename(o.handle, to: name) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    switch result {
+                    case .success:
+                        if let i = self.items.firstIndex(where: { $0.handle == o.handle }) { self.items[i].name = name }
+                        self.applySort()
+                    case .failure(let e):
+                        field.stringValue = o.name
+                        self.endTransfer(e)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Right-click
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let chosen = targets
+        func add(_ title: String, _ action: Selector) { menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self }
+        if chosen.count == 1 { add(chosen[0].isFolder ? "Open" : "Open on the Mac", #selector(openTargets)) }
+        if !chosen.isEmpty {
+            add("Copy to Mac…", #selector(copyToMac))
+            add("Move to Mac…", #selector(moveToMac))
+            if chosen.count == 1 { add("Rename", #selector(renameTarget)) }
+            menu.addItem(.separator())
+            add("Delete…", #selector(deleteSelection))
+            menu.addItem(.separator())
+        }
+        add("Send to Phone…", #selector(sendToPhone))
+        add("New Folder", #selector(newFolder))
+        add("Refresh", #selector(refresh))
+        if busy { menu.items.forEach { $0.isEnabled = $0.action == #selector(refresh) } }
+    }
+
+    @objc private func openTargets() { if let o = targets.first { open(o) } }
+    @objc private func renameTarget() {
+        let row = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
+        if row >= 0 { table.editColumn(0, row: row, with: nil, select: true) }
+    }
+
+    // MARK: Drag out (file promises: the copy happens when dropped) and in (send to the phone)
+
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard shown.indices.contains(row), device != nil else { return nil }
+        let o = shown[row]
+        let type = o.isFolder ? UTType.folder : (UTType(filenameExtension: o.ext) ?? .data)
+        let provider = NSFilePromiseProvider(fileType: type.identifier, delegate: self)
+        provider.userInfo = ["handle": o.handle]
+        return provider
+    }
+
+    nonisolated func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+        MainActor.assumeIsolated { object(for: provider)?.name ?? "File" }
+    }
+
+    nonisolated func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void) {
+        let (found, device) = DispatchQueue.main.sync { MainActor.assumeIsolated { (self.object(for: provider), self.device) } }
+        guard let o = found, let d = device else { return completionHandler(MTPError(message: "That item is gone.")) }
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.status.stringValue = "Copying \(o.name)…" } }
+        let result = Result {
+            try d.queue.sync {
+                if !o.isFolder { return try d.download(o, to: url) { _ in } }
+                var made: [String: URL] = ["": url]
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                for (item, sub) in try Self.expand(d.list(storage: o.storage, parent: o.handle), on: d) {
+                    guard let parent = made[sub] else { continue }
+                    let target = parent.appendingPathComponent(item.name)
+                    if item.isFolder {
+                        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+                        made[sub + item.name + "/"] = target
+                    } else {
+                        try d.download(item, to: target) { _ in }
+                        if let m = item.modified { try? FileManager.default.setAttributes([.modificationDate: m], ofItemAtPath: target.path) }
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.updateStatus() } }
+        if case .failure(let e) = result { completionHandler(e) } else { completionHandler(nil) }
+    }
+
+    private let promiseQueue: OperationQueue = { let q = OperationQueue(); q.qualityOfService = .userInitiated; return q }()
+    nonisolated func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        MainActor.assumeIsolated { promiseQueue }
+    }
+
+    private func object(for provider: NSFilePromiseProvider) -> MTPObject? {
+        guard let handle = (provider.userInfo as? [String: UInt32])?["handle"] else { return nil }
+        return items.first { $0.handle == handle }
+    }
+
+    func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation op: NSTableView.DropOperation) -> NSDragOperation {
+        guard device != nil, !busy, (info.draggingSource as? NSTableView) !== table else { return [] }
+        if op == .on, shown.indices.contains(row), shown[row].isFolder { return .copy }
+        tableView.setDropRow(-1, dropOperation: .on)
+        return .copy
+    }
+
+    func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
+        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard !urls.isEmpty else { return false }
+        let target = dropOperation == .on && shown.indices.contains(row) && shown[row].isFolder ? shown[row] : nil
+        send(urls, into: target)
+        return true
+    }
+}
+
+private extension String {
+    var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
+}

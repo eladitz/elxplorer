@@ -153,6 +153,12 @@ final class Settings {
         set { set((try? JSONEncoder().encode(newValue)) ?? Data(), "savedSearches") }
     }
 
+    /// Where phone files were last copied to.
+    var phoneDestination: URL? {
+        get { d.string(forKey: "phoneDestination").map { URL(fileURLWithPath: $0) } }
+        set { d.set(newValue?.path, forKey: "phoneDestination") }
+    }
+
     var lastSession: [URL] {
         get { (d.stringArray(forKey: "lastSession") ?? []).map { URL(fileURLWithPath: $0) } }
         set { d.set(newValue.map(\.path), forKey: "lastSession") }   // no change notification: nothing redraws

@@ -61,6 +61,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MailReader.show(URL(fileURLWithPath: args[i + 2]))
             return
         }
+        // `--snapshot-phone out.png [Folder/Sub]`: the first plugged-in phone's window, opened at that folder.
+        if let i = args.firstIndex(of: "--snapshot-phone"), i + 1 < args.count {
+            PhoneWindow.snapshotWalk = i + 2 < args.count ? args[i + 2].split(separator: "/").map(String.init) : []
+            PhoneWindow.snapshotDone = { w in
+                if let frame = w.window?.contentView?.superview, let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) {
+                    frame.cacheDisplay(in: frame.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+                }
+                exit(0)
+            }
+            guard let phone = PhoneWatcher.shared.devices.first else { print("no phone"); exit(1) }
+            PhoneWindow.show(phone.id)
+            return
+        }
         // `--snapshot-uninstall out.png [App name]`: the Uninstall Apps window, and that app's review sheet
         // (out.png.review.png). Nothing is quit or moved.
         if let i = args.firstIndex(of: "--snapshot-uninstall"), i + 1 < args.count {

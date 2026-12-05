@@ -1437,6 +1437,10 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
             run(saved)
             return
         }
+        if case .phone(let id) = entry.kind {
+            PhoneWindow.show(id)
+            return
+        }
         guard let url = entry.url else { return }
         if newTab { (NSApp.delegate as? AppDelegate)?.openTab(url, beside: self) } else { navigate(to: url) }
     }
