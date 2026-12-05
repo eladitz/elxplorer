@@ -35,7 +35,8 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     /// A phone shown in this tab instead of a folder (elxphone://<registry id>).
     private var phoneView: PhoneView?
     private let toolsBar = ToolsBar()
-    private var toolsBarHeight: NSLayoutConstraint!
+    private let toolsToggle = NSButton()
+    private var toolsOpen: Bool { UserDefaults.standard.object(forKey: "showToolsBar") as? Bool ?? true }
     private var phoneURL: URL?
     /// Where this tab is: the phone, or the folder.
     private var location: URL? { phoneURL ?? folder }
@@ -193,6 +194,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
             split.addSubview(pane)
         }
         split.delegate = self
+        NotificationCenter.default.addObserver(self, selector: #selector(applyToolsBar), name: Self.toolsBarToggled, object: nil)
         preview.isHidden = true   // shown by updatePreview() when wanted
         preview.onClose = { [weak self] in self?.closePreview() }
         previewOpener.onOpen = { [weak self] in self?.openPreview() }
@@ -202,10 +204,25 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         status.lineBreakMode = .byTruncatingTail
 
         buildPaneHeader()
+        if host == nil {
+            // The tools row and its show/hide button: frame-based like the panes, placed by layoutPanes().
+            toolsBar.translatesAutoresizingMaskIntoConstraints = true
+            toolsToggle.translatesAutoresizingMaskIntoConstraints = true
+            toolsToggle.isBordered = false
+            toolsToggle.imagePosition = .imageOnly
+            toolsToggle.imageScaling = .scaleNone
+            toolsToggle.wantsLayer = true
+            toolsToggle.layer?.cornerRadius = 12
+            toolsToggle.layer?.borderWidth = 1
+            toolsToggle.target = self
+            toolsToggle.action = #selector(toggleTools(_:))
+            updateToolsToggle()
+        }
         for v in [paneHeader, searchBar, split, status, focusLine, previewOpener] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             pane.addSubview(v)
         }
+        if host == nil { pane.addSubview(toolsBar); pane.addSubview(toolsToggle) }
         focusLine.wantsLayer = true
         focusLine.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
         focusLine.isHidden = true
@@ -255,28 +272,19 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         pane.translatesAutoresizingMaskIntoConstraints = true
         duo.addSubview(pane)
         compareBar.isHidden = true
-        for v in [menuBar, toolsBar, compareBar, duo] as [NSView] {
+        for v in [menuBar, compareBar, duo] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
         }
         menuBarHeight = menuBar.heightAnchor.constraint(equalToConstant: Settings.shared.showMenuBar ? 26 : 0)
         menuBar.isHidden = !Settings.shared.showMenuBar
-        NotificationCenter.default.addObserver(self, selector: #selector(applyToolsBar), name: Self.toolsBarToggled, object: nil)
         compareBarHeight = compareBar.heightAnchor.constraint(equalToConstant: 0)
-        let showTools = UserDefaults.standard.object(forKey: "showToolsBar") as? Bool ?? true
-        toolsBarHeight = toolsBar.heightAnchor.constraint(equalToConstant: showTools ? ToolsBar.height : ToolsBar.closedHeight)
-        toolsBar.isOpen = showTools
-        toolsBar.onToggle = { [weak self] in self?.toggleTools(nil) }
         NSLayoutConstraint.activate([
             menuBar.topAnchor.constraint(equalTo: root.topAnchor),
             menuBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             menuBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             menuBarHeight,
-            toolsBar.topAnchor.constraint(equalTo: menuBar.bottomAnchor),
-            toolsBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            toolsBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            toolsBarHeight,
-            compareBar.topAnchor.constraint(equalTo: toolsBar.bottomAnchor),
+            compareBar.topAnchor.constraint(equalTo: menuBar.bottomAnchor),
             compareBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             compareBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             compareBarHeight,
@@ -580,9 +588,21 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
             side -= give; listWidth += give
         }
         listWidth = max(0, listWidth)
+        // The tools row sits over the list and preview, beside the sidebar; they start below it.
+        let bar: CGFloat = host == nil && toolsOpen ? min(ToolsBar.height, height) : 0
         sidebar.scroll.frame = NSRect(x: 0, y: 0, width: side, height: height)
-        list.scroll.frame = NSRect(x: side + sideGap, y: 0, width: listWidth, height: height)
-        preview.frame = NSRect(x: side + sideGap + listWidth + gap, y: 0, width: pane, height: height)
+        list.scroll.frame = NSRect(x: side + sideGap, y: bar, width: listWidth, height: height - bar)
+        preview.frame = NSRect(x: side + sideGap + listWidth + gap, y: bar, width: pane, height: height - bar)
+        if host == nil {
+            let left = side + sideGap
+            toolsBar.frame = self.pane.convert(NSRect(x: left, y: 0, width: total - left, height: max(bar, 1)), from: split)
+            toolsBar.isHidden = bar == 0
+            // Floating at the top-right corner of the files: inside the row when it's open, over the list's corner when not.
+            let size: CGFloat = 24
+            let right = bar > 0 ? total - 10 : left + listWidth - 6
+            let top = bar > 0 ? (bar - size) / 2 : 2
+            toolsToggle.frame = self.pane.convert(NSRect(x: right - size, y: top, width: size, height: size), from: split)
+        }
         duoLayout.layout(duo)   // the sidebar counts towards the left side
         list.fitColumns()
         split.needsDisplay = true   // repaint the dividers where they now are (none left behind)
@@ -1070,24 +1090,34 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
 
     /// Shows or hides the row of tools in every window; remembered.
     @objc func toggleTools(_ sender: Any?) {
-        let show = !(UserDefaults.standard.object(forKey: "showToolsBar") as? Bool ?? true)
-        UserDefaults.standard.set(show, forKey: "showToolsBar")
+        UserDefaults.standard.set(!toolsOpen, forKey: "showToolsBar")
         NotificationCenter.default.post(name: Self.toolsBarToggled, object: nil)
     }
     static let toolsBarToggled = Notification.Name("ElxplorerToolsBarToggled")
 
     @objc private func applyToolsBar() {
-        guard host == nil, toolsBarHeight != nil else { return }
-        let show = UserDefaults.standard.object(forKey: "showToolsBar") as? Bool ?? true
-        if show { toolsBar.isOpen = true }
-        NSAnimationContext.runAnimationGroup({ c in
+        guard host == nil else { return }
+        updateToolsToggle()
+        NSAnimationContext.runAnimationGroup { c in
             c.duration = 0.2
             c.allowsImplicitAnimation = true
-            toolsBarHeight.animator().constant = show ? ToolsBar.height : ToolsBar.closedHeight
-            window?.contentView?.layoutSubtreeIfNeeded()
-        }, completionHandler: { [weak self] in
-            MainActor.assumeIsolated { if !show { self?.toolsBar.isOpen = false } }
-        })
+            layoutPanes()
+        }
+    }
+
+    private func updateToolsToggle() {
+        let open = toolsOpen
+        toolsToggle.image = NSImage(systemSymbolName: open ? "chevron.up" : "wrench.and.screwdriver",
+                                    accessibilityDescription: open ? "Hide tools" : "Show tools")?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
+        toolsToggle.toolTip = (open ? "Hide" : "Show") + " the tools (⌃⌘T)"
+        toolsToggle.contentTintColor = .labelColor
+        toolsToggle.effectiveAppearance.performAsCurrentDrawingAppearance {
+            // Solid, so it reads as a button and nothing underneath shows through.
+            toolsToggle.layer?.backgroundColor = NSColor.controlColor.blended(withFraction: 0.15, of: .white)?.cgColor
+            toolsToggle.layer?.borderColor = NSColor.separatorColor.cgColor
+        }
+        list.reservedRight = open ? 0 : 34   // keep the column headers clear of it
     }
 
     private var firstPhone: UInt64? {
@@ -1607,7 +1637,7 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
         // In place of the file list and preview; the sidebar stays (it's frame-based, so follow its edge).
         let besideSidebar = host == nil && !sidebar.scroll.isHidden
         NSLayoutConstraint.activate([
-            phone.topAnchor.constraint(equalTo: split.topAnchor),
+            host == nil ? phone.topAnchor.constraint(equalTo: toolsBar.bottomAnchor) : phone.topAnchor.constraint(equalTo: split.topAnchor),
             besideSidebar ? phone.leadingAnchor.constraint(equalTo: sidebar.scroll.trailingAnchor, constant: 1)
                           : phone.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
             phone.trailingAnchor.constraint(equalTo: pane.trailingAnchor),

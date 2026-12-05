@@ -196,9 +196,12 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
     var isGrid: Bool { Settings.shared.viewMode == "icons" }
     var focusView: NSView { isGrid ? grid : table }
 
+    /// Width kept free at the right of the columns (for the floating Tools button).
+    var reservedRight: CGFloat = 0 { didSet { if reservedRight != oldValue { fitColumns() } } }
+
     func fitColumns() {
         guard !isGrid, let name = table.tableColumn(withIdentifier: .init("name")) else { return }
-        let available = scroll.contentView.bounds.width
+        let available = scroll.contentView.bounds.width - reservedRight
         let spacing = table.intercellSpacing.width
         let others = table.tableColumns.filter { !$0.isHidden && $0 !== name }.reduce(0) { $0 + $1.width + spacing }
         let target = min(name.maxWidth, max(140, available - others - spacing - 2))

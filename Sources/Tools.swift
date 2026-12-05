@@ -102,28 +102,24 @@ enum Tools {
     }
 }
 
-/// The row of tools under the address bar. Scrolls sideways when the window is too narrow for all of it.
+/// The row of tools above the file list, from the sidebar's edge to the window's right. Browser places it (the
+/// panes are laid out by hand) and owns the floating button that shows and hides it. Scrolls sideways when narrow.
 @MainActor
 final class ToolsBar: NSView {
-    static let height: CGFloat = 50
-    static let closedHeight: CGFloat = 22
+    static let height: CGFloat = 54
     private let stack = NSStackView()
-    private let scroll = NSScrollView()
-    private let handle = NSButton()
-    var onToggle: (() -> Void)?
-
-    /// Open shows the icons with "Hide" at the right; closed leaves a slim strip with "Tools" to open it again.
-    var isOpen = true { didSet { update() } }
 
     init() {
         super.init(frame: .zero)
         stack.orientation = .horizontal
+        stack.alignment = .centerY
         stack.spacing = 2
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
+        // Room on the right for the floating show/hide button.
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 6, bottom: 0, right: 44)
         stack.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = NSScrollView()
         scroll.drawsBackground = false
-        scroll.hasHorizontalScroller = true
-        scroll.autohidesScrollers = true
+        scroll.hasHorizontalScroller = false
         scroll.horizontalScrollElasticity = .none
         scroll.verticalScrollElasticity = .none
         scroll.documentView = stack
@@ -131,43 +127,24 @@ final class ToolsBar: NSView {
         let line = NSBox()
         line.boxType = .separator
         line.translatesAutoresizingMaskIntoConstraints = false
-        handle.bezelStyle = .inline
-        handle.controlSize = .small
-        handle.font = .systemFont(ofSize: 11, weight: .medium)
-        handle.imagePosition = .imageLeading
-        handle.target = self
-        handle.action = #selector(handlePressed)
-        handle.translatesAutoresizingMaskIntoConstraints = false
         addSubview(scroll)
         addSubview(line)
-        addSubview(handle)
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: topAnchor), scroll.bottomAnchor.constraint(equalTo: line.topAnchor),
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor), scroll.trailingAnchor.constraint(equalTo: handle.leadingAnchor, constant: -6),
-            handle.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            handle.centerYAnchor.constraint(equalTo: centerYAnchor),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor), scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
             stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-            stack.heightAnchor.constraint(equalTo: scroll.contentView.heightAnchor),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentView.bottomAnchor),
             stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
             line.leadingAnchor.constraint(equalTo: leadingAnchor), line.trailingAnchor.constraint(equalTo: trailingAnchor),
             line.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
         fill()
-        update()
         NotificationCenter.default.addObserver(self, selector: #selector(refill), name: Tools.changed, object: nil)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     @objc private func refill() { fill() }
-    @objc private func handlePressed() { onToggle?() }
-
-    private func update() {
-        scroll.isHidden = !isOpen
-        handle.title = isOpen ? "Hide Tools" : "Show Tools"
-        handle.image = NSImage(systemSymbolName: isOpen ? "chevron.up" : "chevron.down", accessibilityDescription: nil)
-        handle.toolTip = (isOpen ? "Hide" : "Show") + " the row of tools (⌃⌘T)"
-    }
 
     private func fill() {
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -176,7 +153,7 @@ final class ToolsBar: NSView {
             if n > 0 {
                 let gap = NSBox()
                 gap.boxType = .separator
-                gap.heightAnchor.constraint(equalToConstant: 30).isActive = true
+                gap.heightAnchor.constraint(equalToConstant: 28).isActive = true
                 stack.addArrangedSubview(gap)
             }
             for t in tools { stack.addArrangedSubview(ToolButton(t)) }
@@ -184,31 +161,55 @@ final class ToolsBar: NSView {
     }
 }
 
-/// One tool in the bar: its coloured icon over a short label; the tooltip says what it does.
+/// One tool in the bar: its coloured icon over a short label, a gap between; the tooltip says what it does.
 @MainActor
-private final class ToolButton: NSButton {
+private final class ToolButton: NSView {
     private let tool: Tool
+    private var hovering = false { didSet { needsDisplay = true } }
 
     init(_ tool: Tool) {
         self.tool = tool
         super.init(frame: .zero)
-        title = tool.short ?? tool.title
-        font = .systemFont(ofSize: 10.5)
-        let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium).applying(.init(paletteColors: [tool.tint]))
-        image = (NSImage(systemSymbolName: tool.symbol, accessibilityDescription: tool.title)
-                 ?? NSImage(systemSymbolName: "wrench.and.screwdriver", accessibilityDescription: tool.title))?.withSymbolConfiguration(config)
-        imagePosition = .imageAbove
-        isBordered = false
-        bezelStyle = .regularSquare
-        toolTip = tool.title + " — " + tool.detail
-        target = self
-        action = #selector(pressed)
         translatesAutoresizingMaskIntoConstraints = false
-        widthAnchor.constraint(greaterThanOrEqualToConstant: 62).isActive = true
-        heightAnchor.constraint(equalToConstant: 42).isActive = true
+        toolTip = tool.title + " — " + tool.detail
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(tool.title)
+        let icon = NSImageView(image: (NSImage(systemSymbolName: tool.symbol, accessibilityDescription: nil)
+                                       ?? NSImage(systemSymbolName: "wrench.and.screwdriver", accessibilityDescription: nil)!)
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 16, weight: .medium).applying(.init(paletteColors: [tool.tint])))!)
+        let label = NSTextField(labelWithString: tool.short ?? tool.title)
+        label.font = .systemFont(ofSize: 10.5)
+        label.alignment = .center
+        for v in [icon, label] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
+        NSLayoutConstraint.activate([
+            icon.heightAnchor.constraint(equalToConstant: 20),
+            icon.centerXAnchor.constraint(equalTo: centerXAnchor),
+            icon.topAnchor.constraint(equalTo: topAnchor, constant: 5),
+            label.topAnchor.constraint(equalTo: icon.bottomAnchor, constant: 4),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 60),
+        ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    @objc private func pressed() { Tools.run(tool, from: self) }
+    override func updateTrackingAreas() {
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { Tools.run(tool, from: self) }
+    }
+    override func accessibilityPerformPress() -> Bool { Tools.run(tool, from: self); return true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard hovering else { return }
+        NSColor.labelColor.withAlphaComponent(0.08).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+    }
 }
