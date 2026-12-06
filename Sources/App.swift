@@ -70,7 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
             }
             PhoneCleaner.snapshotDone = { c in
-                for tab in 0..<4 { c.showTab(tab); draw(c.window, args[i + 1] + "-\(tab).png") }
+                for tab in 0..<5 { c.showTab(tab); draw(c.window, args[i + 1] + "-\(tab).png") }
                 exit(0)
             }
             let browser = newWindow(Home.url)
@@ -80,6 +80,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 exit(0)
             }
             return
+        }
+        // `--snapshot-phone-demo out.png`: Clean Up with made-up phone contents: By App, WhatsApp, WhatsApp Video.
+        if let i = args.firstIndex(of: "--snapshot-phone-demo"), i + 1 < args.count {
+            var items: [PhoneItem] = []
+            var h: UInt32 = 1
+            func add(_ path: String, _ name: String, _ size: Int64, _ n: Int) {
+                for k in 0..<n {
+                    let o = MTPObject(handle: h, storage: 1, parent: 0, name: n == 1 ? name : name.replacingOccurrences(of: ".", with: "-\(k).", options: .backwards),
+                                      size: UInt64(size), format: 0, modified: Date(timeIntervalSince1970: 1_760_000_000 + Double(k) * 86_400))
+                    items.append(PhoneItem(object: o, path: path, why: PhoneScan.describe(o, path: path)))
+                    h += 1
+                }
+            }
+            add("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video", "VID-20261101-WA.mp4", 48_000_000, 220)
+            add("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images", "IMG-20261101-WA.jpg", 260_000, 3100)
+            add("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video/Sent", "VID-20261101-WA.mp4", 30_000_000, 60)
+            add("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Voice Notes/202644", "PTT-20261101-WA.opus", 90_000, 900)
+            add("Android/media/com.whatsapp/WhatsApp/Media/.Statuses", "status.mp4", 9_000_000, 40)
+            add("Android/media/com.whatsapp/WhatsApp/Databases", "msgstore.db.crypt14", 900_000_000, 1)
+            add("DCIM/Camera", "PXL_20261101.mp4", 350_000_000, 70)
+            add("DCIM/Camera", "PXL_20261101.jpg", 3_500_000, 2400)
+            add("Pictures/Screenshots", "Screenshot_20261101.png", 900_000, 800)
+            add("Android/media/org.telegram.messenger/Telegram/Telegram Video", "video.mp4", 25_000_000, 80)
+            add("Download", "file.pdf", 2_000_000, 150)
+            let c = PhoneCleaner.demo(items)
+            func draw(_ path: String) {
+                guard let frame = c.window?.contentView?.superview, let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { return }
+                frame.cacheDisplay(in: frame.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                if ProcessInfo.processInfo.environment["ELX_LAYOUT"] != nil, let content = c.window?.contentView {
+                    print("content", content.frame, "window", c.window!.frame)
+                    for v in content.subviews { print(type(of: v), v.frame, "ambiguous:", v.hasAmbiguousLayout)
+                        for c in v.constraintsAffectingLayout(for: .vertical) { print("   ", c) } }
+                }
+                draw(args[i + 1] + "-apps.png")
+                c.drillInto(["WhatsApp"]); c.window?.displayIfNeeded()
+                draw(args[i + 1] + "-whatsapp.png")
+                c.drillInto(["WhatsApp", "WhatsApp Video"]); c.window?.displayIfNeeded()
+                draw(args[i + 1] + "-files.png")
+                exit(0)
+            }
+            return
+        }
+        // `--test-phone-owner`: prints how Clean Up groups typical phone paths by app (no phone needed).
+        if args.contains("--test-phone-owner") {
+            for (path, name) in [("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video", "VID-1.mp4"),
+                                 ("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/Sent", "IMG-1.jpg"),
+                                 ("Android/media/com.whatsapp/WhatsApp/Media/.Statuses", "a.jpg"),
+                                 ("Android/media/com.whatsapp/WhatsApp/Databases", "msgstore.db.crypt14"),
+                                 ("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Voice Notes/202449", "PTT-1.opus"),
+                                 ("WhatsApp/Media/WhatsApp Documents", "x.pdf"),
+                                 ("Android/media/org.telegram.messenger/Telegram/Telegram Video", "v.mp4"),
+                                 ("DCIM/Camera", "PXL_1.jpg"), ("DCIM/Camera", "PXL_2.mp4"), ("Pictures/Screenshots", "s.png"),
+                                 ("Download", "a.pdf"), ("Pictures/Instagram", "i.jpg"), ("Movies", "m.mp4"), ("", "loose.txt"),
+                                 ("Android/obb/com.game.big", "main.obb"), ("Recordings", "r.m4a")] {
+                let o = MTPObject(handle: 1, storage: 1, parent: 0, name: name, size: 1, format: 0, modified: nil)
+                let r = PhoneScan.owner(PhoneItem(object: o, path: path, why: ""))
+                print("\(path.isEmpty ? "(top)" : path)/\(name)  →  \(r.app) › \(r.part)")
+            }
+            exit(0)
         }
         // `--snapshot-copy out.png`: a window whose folder a (made-up) phone copy is going into, for the bottom bar.
         if let i = args.firstIndex(of: "--snapshot-copy"), i + 1 < args.count {

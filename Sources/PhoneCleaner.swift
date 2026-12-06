@@ -17,6 +17,7 @@ struct PhoneItem {
 
 final class PhoneScan: @unchecked Sendable {
     struct Result {
+        var all: [PhoneItem] = []
         var biggest: [PhoneItem] = []
         var duplicates: [[PhoneItem]] = []
         var junk: [PhoneItem] = []
@@ -62,6 +63,7 @@ final class PhoneScan: @unchecked Sendable {
                 if let junk = Self.junk(o, path: path) { r.junk.append(junk) }
             }
         }
+        r.all = all
         r.biggest = Array(all.filter { $0.size >= 1_000_000 }.sorted { $0.size > $1.size }.prefix(400))
 
         // Duplicates: same size, then the same first and last 64 KB, then the same SHA-256.
@@ -102,6 +104,73 @@ final class PhoneScan: @unchecked Sendable {
     }
 
     // MARK: What things are
+
+    /// Which app (or source) a file belongs to, and the part of it: ("WhatsApp", "WhatsApp Video"),
+    /// ("Camera", "Videos"), ("Telegram", "Telegram Documents"), ("Downloads", "PDF files").
+    static func owner(_ item: PhoneItem) -> (app: String, part: String) {
+        let parts = item.path.split(separator: "/").map(String.init)
+        let o = item.object
+        func at(_ i: Int, or fallback: String = "Loose files") -> String { parts.count > i ? parts[i] : fallback }
+        let kind = o.isVideo ? "Videos" : o.isImage ? "Photos" : (o.ext.isEmpty ? "Other files" : o.ext.uppercased() + " files")
+        guard let top = parts.first else { return ("Loose files", kind) }
+        switch top.lowercased() {
+        case "android" where parts.count >= 3:
+            let area = parts[1].lowercased()
+            let app = appName(parts[2])
+            if area == "obb" { return (app, "Game and app data") }
+            // Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video/Sent
+            if parts.count > 3, parts[3].lowercased().hasPrefix("whatsapp") {
+                return (app, Self.whatsAppPart(Array(parts.dropFirst(4))))
+            }
+            // Apps that keep their own folder inside (…/org.telegram.messenger/Telegram/Telegram Video): go past it.
+            if parts.count > 4, parts[3].lowercased() == app.lowercased() { return (app, parts[4]) }
+            return (app, at(3, or: kind))
+        case "telegram":
+            return ("Telegram", at(1, or: kind))
+        case "whatsapp", "whatsapp business":
+            return (top, Self.whatsAppPart(Array(parts.dropFirst(1))))
+        case "dcim":
+            let sub = at(1, or: "Camera")
+            if sub.lowercased() == "camera" { return ("Camera", kind) }
+            if sub.lowercased() == "screenshots" { return ("Screenshots", kind) }
+            return (sub, kind)
+        case "pictures", "movies", "music", "documents":
+            guard parts.count > 1 else { return (top, kind) }
+            if parts[1].lowercased() == "screenshots" { return ("Screenshots", kind) }
+            return (parts[1], at(2, or: kind))
+        case "download", "downloads": return ("Downloads", kind)
+        case "recordings": return ("Recordings", kind)
+        default: return (top, parts.count > 1 ? parts[1] : kind)
+        }
+    }
+
+    /// "Media/WhatsApp Video/Sent" → "WhatsApp Video (sent)"; "Databases" → "Chat backups".
+    private static func whatsAppPart(_ rest: [String]) -> String {
+        guard let first = rest.first else { return "Loose files" }
+        switch first.lowercased() {
+        case "media":
+            guard rest.count > 1 else { return "Media" }
+            let name = rest[1] == ".Statuses" ? "Statuses you viewed" : rest[1]
+            return rest.count > 2 && rest[2].lowercased() == "sent" ? name + " (sent by you)" : name
+        case "databases": return "Chat backups"
+        case "backups": return "Settings backups"
+        default: return first
+        }
+    }
+
+    static func appName(_ package: String) -> String {
+        let known = ["com.whatsapp": "WhatsApp", "com.whatsapp.w4b": "WhatsApp Business", "org.telegram.messenger": "Telegram",
+                     "org.thunderdog.challegram": "Telegram X", "com.instagram.android": "Instagram", "com.facebook.orca": "Messenger",
+                     "com.facebook.katana": "Facebook", "com.snapchat.android": "Snapchat", "com.zhiliaoapp.musically": "TikTok",
+                     "com.google.android.apps.photos": "Google Photos", "com.google.android.youtube": "YouTube",
+                     "com.spotify.music": "Spotify", "com.viber.voip": "Viber", "org.thoughtcrime.securesms": "Signal",
+                     "com.google.android.gm": "Gmail", "com.android.chrome": "Chrome", "com.discord": "Discord",
+                     "com.google.android.apps.messaging": "Messages", "com.netflix.mediaclient": "Netflix",
+                     "com.google.android.GoogleCamera": "Pixel Camera", "com.google.android.apps.recorder": "Recorder"]
+        if let name = known[package] { return name }
+        // com.example.someapp → "someapp"
+        return package.split(separator: ".").last.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? package
+    }
 
     static func junkFolder(_ name: String, path: String) -> String? {
         name == ".thumbnails" ? "Small preview pictures Android keeps of your photos and videos. Android makes them again when needed." : nil
@@ -156,7 +225,16 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
         w.scan()
     }
 
-    private enum Row { case group(Int, Int64, Int), item(PhoneItem) }
+    /// bucket: an app, or a part of one (name, bytes, files, share of the phone), to click into.
+    private enum Row { case group(Int, Int64, Int), item(PhoneItem), bucket(String, Int64, Int, Double) }
+    private enum Tab: Int { case apps, biggest, duplicates, leftovers, ticked }
+    private var tab: Tab { Tab(rawValue: tabs.selectedSegment) ?? .apps }
+    /// Where By App is: [] = every app, [app] = its parts, [app, part] = the files.
+    private var drill: [String] = []
+    private let crumb = NSButton()
+    private let preview = PhoneMediaPreview()
+    private var thumbs: [UInt32: NSImage] = [:]
+    private var thumbWanted: Set<UInt32> = []
     private let info: MTPDeviceInfo
     private var device: MTPDevice?
     private let storage: MTPStorage
@@ -167,7 +245,7 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
     private var ticked: Set<UInt32> = []
     private var busy = false
 
-    private let tabs = NSSegmentedControl(labels: ["Biggest Files", "Duplicates", "Leftovers", "Ticked"], trackingMode: .selectOne, target: nil, action: nil)
+    private let tabs = NSSegmentedControl(labels: ["By App", "Biggest Files", "Duplicates", "Leftovers", "Ticked"], trackingMode: .selectOne, target: nil, action: nil)
     private let table = NSTableView()
     private let status = NSTextField(labelWithString: "")
     private let summary = NSTextField(labelWithString: "")
@@ -176,7 +254,23 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
     private var buttons: [NSButton] = []
     private let stopButton = NSButton(title: "Stop", target: nil, action: nil)
 
-    private init(_ info: MTPDeviceInfo, device: MTPDevice, storage: MTPStorage) {
+    /// `--snapshot-phone-demo`: the window filled with made-up phone contents, no phone involved.
+    static func demo(_ items: [PhoneItem]) -> PhoneCleaner {
+        let w = PhoneCleaner(MTPDeviceInfo(id: 1, entry: 1, name: "Pixel 7", owner: nil), device: nil,
+                             storage: MTPStorage(id: 1, name: "Internal shared storage", capacity: 128_000_000_000, free: 565_000_000))
+        var r = PhoneScan.Result()
+        r.all = items
+        r.files = items.count
+        r.bytes = items.reduce(0) { $0 + $1.size }
+        r.biggest = Array(items.sorted { $0.size > $1.size }.prefix(400))
+        w.showWindow(nil)
+        w.scanned(r)
+        return w
+    }
+
+    func drillInto(_ names: [String]) { drill = names; reloadRows() }
+
+    private init(_ info: MTPDeviceInfo, device: MTPDevice?, storage: MTPStorage) {
         self.info = info
         self.device = device
         self.storage = storage
@@ -203,9 +297,16 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
             buttons.append(b)
             return b
         }
-        let top = NSStackView(views: [tabs, NSView(), button("Tick All", #selector(tickAll)), button("Untick All", #selector(untickAll)),
+        crumb.bezelStyle = .inline
+        crumb.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back")
+        crumb.imagePosition = .imageLeading
+        crumb.target = self
+        crumb.action = #selector(drillUp)
+        crumb.isHidden = true
+        let top = NSStackView(views: [tabs, crumb, NSView(), button("Tick All", #selector(tickAll)), button("Untick All", #selector(untickAll)),
                                       button("Tick Extra Copies", #selector(tickExtraCopies))])
         top.spacing = 8
+        top.setHuggingPriority(.required, for: .vertical)
 
         for (id, title, width) in [("tick", "", 26.0), ("name", "Name", 300.0), ("size", "Size", 90.0), ("date", "Date", 150.0), ("why", "What it is", 380.0)] {
             let c = NSTableColumn(identifier: .init(id))
@@ -220,12 +321,15 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
         table.style = .fullWidth
         table.dataSource = self
         table.delegate = self
+        table.target = self
+        table.action = #selector(rowClicked)
         let scroll = NSScrollView()
         scroll.documentView = table
         scroll.hasVerticalScroller = true
 
         spinner.style = .spinning
         spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
         bar.style = .bar
         bar.isHidden = true
         bar.widthAnchor.constraint(equalToConstant: 160).isActive = true
@@ -242,7 +346,7 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
         let bottom = NSStackView(views: [spinner, status, NSView(), bar, stopButton, summary, move, delete])
         bottom.spacing = 8
 
-        for v in [top, scroll, bottom] as [NSView] {
+        for v in [top, scroll, bottom, preview] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(v)
         }
@@ -252,7 +356,9 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
             top.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
             scroll.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 10),
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: preview.leadingAnchor),
+            preview.topAnchor.constraint(equalTo: scroll.topAnchor), preview.bottomAnchor.constraint(equalTo: scroll.bottomAnchor),
+            preview.trailingAnchor.constraint(equalTo: content.trailingAnchor), preview.widthAnchor.constraint(equalToConstant: 300),
             bottom.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 10),
             bottom.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
             bottom.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
@@ -293,9 +399,7 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
         let wasted = r.duplicates.reduce(Int64(0)) { $0 + $1[0].size * Int64($1.count - 1) }
         status.stringValue = (r.stopped ? "Stopped early. " : "") + "\(r.files) files, \(Format.size(r.bytes)) on \(storage.name) · \(Format.size(Int64(storage.free))) free"
             + (wasted > 0 ? " · duplicates waste \(Format.size(wasted))" : "")
-        tabs.setLabel("Biggest Files (\(r.biggest.count))", forSegment: 0)
-        tabs.setLabel("Duplicates (\(r.duplicates.count))", forSegment: 1)
-        tabs.setLabel("Leftovers (\(r.junk.count))", forSegment: 2)
+        updateTabLabels()
         reloadRows()
         Self.snapshotDone?(self)
     }
@@ -304,25 +408,112 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
 
     private var allItems: [PhoneItem] {
         var seen = Set<UInt32>()
-        return (result.biggest + result.duplicates.flatMap { $0 } + result.junk).filter { seen.insert($0.object.handle).inserted }
+        return (result.all + result.junk).filter { seen.insert($0.object.handle).inserted }
+    }
+
+    private func updateTabLabels() {
+        tabs.setLabel("By App", forSegment: Tab.apps.rawValue)
+        tabs.setLabel("Biggest Files (\(result.biggest.count))", forSegment: Tab.biggest.rawValue)
+        tabs.setLabel("Duplicates (\(result.duplicates.count))", forSegment: Tab.duplicates.rawValue)
+        tabs.setLabel("Leftovers (\(result.junk.count))", forSegment: Tab.leftovers.rawValue)
+        tabs.setLabel("Ticked (\(ticked.count))", forSegment: Tab.ticked.rawValue)
     }
 
     @objc private func tabChanged() { reloadRows() }
+
+    // MARK: By App
+
+    /// Files grouped by what `drill` points at: apps, then an app's parts.
+    private func buckets() -> [Row] {
+        let total = max(Double(result.all.reduce(Int64(0)) { $0 + $1.size }), 1)
+        let level = drill.count
+        var groups: [String: (Int64, Int)] = [:]
+        for it in result.all {
+            let (app, part) = PhoneScan.owner(it)
+            if level == 1, app != drill[0] { continue }
+            let key = level == 0 ? app : part
+            groups[key, default: (0, 0)].0 += it.size
+            groups[key, default: (0, 0)].1 += 1
+        }
+        return groups.sorted { $0.value.0 > $1.value.0 }.map { .bucket($0.key, $0.value.0, $0.value.1, Double($0.value.0) / total) }
+    }
+
+    private func filesInDrill() -> [PhoneItem] {
+        result.all.filter { let o = PhoneScan.owner($0); return o.app == drill[0] && o.part == drill[1] }.sorted { $0.size > $1.size }
+    }
+
+    /// The files under a bucket row (for its tick box).
+    private func files(under name: String) -> [PhoneItem] {
+        result.all.filter { let o = PhoneScan.owner($0); return drill.isEmpty ? o.app == name : (o.app == drill[0] && o.part == name) }
+    }
+
+    @objc private func rowClicked() {
+        let row = table.clickedRow
+        guard row >= 0, row < rows.count, table.clickedColumn != 0 else { return updatePreview() }
+        if case .bucket(let name, _, _, _) = rows[row] {
+            drill.append(name)
+            reloadRows()
+            table.scrollRowToVisible(0)
+        } else {
+            updatePreview()
+        }
+    }
+
+    @objc private func drillUp() {
+        guard !drill.isEmpty else { return }
+        drill.removeLast()
+        reloadRows()
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) { updatePreview() }
+
+    private func updatePreview() {
+        let sel = table.selectedRowIndexes
+        guard sel.count == 1, let i = sel.first, i < rows.count, case .item(let it) = rows[i], let d = device else {
+            if case .apps = tab, drill.count < 2 { preview.clear("Click an app to see what it keeps on the phone.") }
+            else { preview.clear(sel.count > 1 ? "\(sel.count) selected" : "Select a photo or video to see it here.") }
+            return
+        }
+        preview.show(it.object, on: d)
+    }
+
+    private func thumbnail(for o: MTPObject, row: Int) -> NSImage? {
+        if let t = thumbs[o.handle] { return t }
+        guard o.isImage || o.isVideo, !busy, let d = device, thumbWanted.insert(o.handle).inserted else { return nil }
+        d.queue.async {
+            let image = (try? d.thumbnail(o.handle)).flatMap { NSImage(data: $0) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let image else { return }
+                    self.thumbs[o.handle] = image
+                    if let r = self.rows.firstIndex(where: { if case .item(let it) = $0 { return it.object.handle == o.handle }; return false }) {
+                        self.table.reloadData(forRowIndexes: [r], columnIndexes: [1])
+                    }
+                }
+            }
+        }
+        return nil
+    }
     func showTab(_ i: Int) { tabs.selectedSegment = i; reloadRows(); table.displayIfNeeded() }
 
     private func reloadRows() {
-        switch tabs.selectedSegment {
-        case 0: rows = result.biggest.map(Row.item)
-        case 1:
+        crumb.isHidden = tab != .apps || drill.isEmpty
+        crumb.title = drill.count == 1 ? "All apps" : drill.first ?? ""
+        switch tab {
+        case .apps: rows = drill.count < 2 ? buckets() : filesInDrill().map(Row.item)
+        case .biggest: rows = result.biggest.map(Row.item)
+        case .duplicates:
             rows = []
             for (i, g) in result.duplicates.enumerated() {
                 rows.append(.group(g.count, g[0].size * Int64(g.count - 1), i))
                 rows += g.map(Row.item)
             }
-        case 2: rows = result.junk.map(Row.item)
-        default: rows = allItems.filter { ticked.contains($0.object.handle) }.map(Row.item)
+        case .leftovers: rows = result.junk.map(Row.item)
+        case .ticked: rows = allItems.filter { ticked.contains($0.object.handle) }.map(Row.item)
         }
-        tabs.setLabel("Ticked (\(ticked.count))", forSegment: 3)
+        updateTabLabels()
+        if let w = window { w.title = "Clean Up \(info.name)" + (tab == .apps && !drill.isEmpty ? " › " + drill.joined(separator: " › ") : "") }
+        updatePreview()
         table.reloadData()
         updateButtons()
     }
@@ -334,19 +525,32 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
         for b in buttons {
             switch b.action {
             case #selector(moveTicked), #selector(deleteTicked): b.isEnabled = !busy && !chosen.isEmpty
-            case #selector(tickExtraCopies): b.isHidden = tabs.selectedSegment != 1; b.isEnabled = !busy
+            case #selector(tickExtraCopies): b.isHidden = tab != .duplicates; b.isEnabled = !busy
             default: b.isEnabled = !busy
             }
         }
     }
 
-    private var shownItems: [PhoneItem] { rows.compactMap { if case .item(let it) = $0 { return it } else { return nil } } }
+    private var shownItems: [PhoneItem] {
+        rows.flatMap { row -> [PhoneItem] in
+            switch row {
+            case .item(let it): return [it]
+            case .bucket(let name, _, _, _): return files(under: name)
+            case .group: return []
+            }
+        }
+    }
     @objc private func tickAll() { shownItems.forEach { ticked.insert($0.object.handle) }; reloadRows() }
     @objc private func untickAll() { shownItems.forEach { ticked.remove($0.object.handle) }; reloadRows() }
     /// Every copy but the oldest of each duplicate set.
     @objc private func tickExtraCopies() { result.duplicates.forEach { $0.dropFirst().forEach { ticked.insert($0.object.handle) } }; reloadRows() }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        if case .bucket = rows[row] { return 44 }
+        return 34
+    }
 
     func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool { if case .group = rows[row] { return true }; return false }
 
@@ -355,6 +559,9 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
             let l = NSTextField(labelWithString: "\(count) identical copies · \(Format.size(wasted)) wasted")
             l.font = .boldSystemFont(ofSize: 12)
             return l
+        }
+        if case .bucket(let name, let bytes, let count, let share) = rows[row], let id = tableColumn?.identifier.rawValue {
+            return bucketCell(id, name, bytes, count, share)
         }
         guard case .item(let it) = rows[row], let id = tableColumn?.identifier.rawValue else { return nil }
         switch id {
@@ -365,7 +572,9 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
             return box
         case "name":
             let cell = NSTableCellView()
-            let icon = NSImageView(image: it.object.isFolder ? NSWorkspace.shared.icon(for: .folder) : NSWorkspace.shared.icon(for: UTType(filenameExtension: it.object.ext) ?? .data))
+            let icon = NSImageView(image: thumbnail(for: it.object, row: row)
+                ?? (it.object.isFolder ? NSWorkspace.shared.icon(for: .folder) : NSWorkspace.shared.icon(for: UTType(filenameExtension: it.object.ext) ?? .data)))
+            icon.imageScaling = .scaleProportionallyUpOrDown
             let name = NSTextField(labelWithString: it.object.name)
             name.lineBreakMode = .byTruncatingMiddle
             let path = NSTextField(labelWithString: it.path.isEmpty ? storage.name : it.path)
@@ -407,10 +616,97 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
         }
     }
 
+    /// An app (or part of one): tick box for all its files, name and file count, size, and its share as a bar.
+    private func bucketCell(_ id: String, _ name: String, _ bytes: Int64, _ count: Int, _ share: Double) -> NSView? {
+        let cell = NSTableCellView()
+        let view: NSView
+        switch id {
+        case "tick":
+            let inside = files(under: name).map(\.object.handle)
+            let on = inside.filter(ticked.contains).count
+            let box = NSButton(checkboxWithTitle: "", target: self, action: #selector(bucketTicked(_:)))
+            box.allowsMixedState = true
+            box.state = on == 0 ? .off : on == inside.count ? .on : .mixed
+            box.identifier = .init(name)
+            return box
+        case "name":
+            let icon = NSImageView(image: NSImage(systemSymbolName: drill.isEmpty ? Self.symbol(for: name) : "folder", accessibilityDescription: nil)!)
+            icon.symbolConfiguration = .init(pointSize: 15, weight: .regular)
+            icon.contentTintColor = .controlAccentColor
+            let title = NSTextField(labelWithString: name)
+            title.font = .systemFont(ofSize: 13, weight: .semibold)
+            title.lineBreakMode = .byTruncatingTail
+            let sub = NSTextField(labelWithString: "\(count) file\(count == 1 ? "" : "s")")
+            sub.font = .systemFont(ofSize: 10.5)
+            sub.textColor = .secondaryLabelColor
+            let chevron = NSImageView(image: NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "Open")!)
+            chevron.contentTintColor = .tertiaryLabelColor
+            let texts = NSStackView(views: [title, sub])
+            texts.orientation = .vertical
+            texts.alignment = .leading
+            texts.spacing = 0
+            let row = NSStackView(views: [icon, texts, NSView(), chevron])
+            row.spacing = 8
+            icon.widthAnchor.constraint(equalToConstant: 22).isActive = true
+            view = row
+        case "size":
+            let l = NSTextField(labelWithString: Format.size(bytes))
+            l.alignment = .right
+            l.font = .systemFont(ofSize: 12, weight: .medium)
+            view = l
+        case "why":
+            let level = NSLevelIndicator()
+            level.levelIndicatorStyle = .continuousCapacity
+            level.minValue = 0
+            level.maxValue = 100
+            level.doubleValue = max(share * 100, 0.5)
+            level.fillColor = .controlAccentColor
+            let pct = NSTextField(labelWithString: share >= 0.001 ? String(format: "%.1f%% of what's on the phone", share * 100) : "under 0.1%")
+            pct.font = .systemFont(ofSize: 11)
+            pct.textColor = .secondaryLabelColor
+            let row = NSStackView(views: [level, pct])
+            row.spacing = 8
+            level.widthAnchor.constraint(equalToConstant: 120).isActive = true
+            view = row
+        default:
+            return nil
+        }
+        view.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(view)
+        NSLayoutConstraint.activate([view.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
+                                     view.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6),
+                                     view.centerYAnchor.constraint(equalTo: cell.centerYAnchor)])
+        return cell
+    }
+
+    private static func symbol(for app: String) -> String {
+        let a = app.lowercased()
+        if a.hasPrefix("whatsapp") { return "bubble.left.and.bubble.right" }
+        switch a {
+        case "telegram", "telegram x", "signal", "messenger", "viber", "messages": return "bubble.left.and.bubble.right"
+        case "camera", "pixel camera": return "camera"
+        case "screenshots": return "camera.viewfinder"
+        case "downloads": return "arrow.down.circle"
+        case "recordings", "recorder": return "waveform"
+        case "music", "spotify": return "music.note"
+        case "movies", "youtube", "netflix", "tiktok": return "film"
+        case "documents": return "doc.text"
+        default: return "app"
+        }
+    }
+
+    @objc private func bucketTicked(_ box: NSButton) {
+        guard let name = box.identifier?.rawValue else { return }
+        let inside = files(under: name).map(\.object.handle)
+        if box.state == .off { inside.forEach { ticked.remove($0) } } else { box.state = .on; inside.forEach { ticked.insert($0) } }
+        updateTabLabels()
+        updateButtons()
+    }
+
     @objc private func tickClicked(_ box: NSButton) {
         let handle = UInt32(box.tag)
         if box.state == .on { ticked.insert(handle) } else { ticked.remove(handle) }
-        tabs.setLabel("Ticked (\(ticked.count))", forSegment: 3)
+        updateTabLabels()
         updateButtons()
     }
 
@@ -527,12 +823,11 @@ final class PhoneCleaner: NSWindowController, NSWindowDelegate, NSTableViewDataS
         bar.isHidden = true
         let freed = allItems.filter { gone.contains($0.object.handle) }.reduce(Int64(0)) { $0 + $1.size }
         result.biggest.removeAll { gone.contains($0.object.handle) }
+        result.all.removeAll { gone.contains($0.object.handle) }
         result.junk.removeAll { gone.contains($0.object.handle) }
         result.duplicates = result.duplicates.map { $0.filter { !gone.contains($0.object.handle) } }.filter { $0.count > 1 }
         ticked.subtract(gone)
-        tabs.setLabel("Biggest Files (\(result.biggest.count))", forSegment: 0)
-        tabs.setLabel("Duplicates (\(result.duplicates.count))", forSegment: 1)
-        tabs.setLabel("Leftovers (\(result.junk.count))", forSegment: 2)
+        updateTabLabels()
         reloadRows()
         status.stringValue = "\(folder == nil ? "Deleted" : "Moved") \(gone.count) item\(gone.count == 1 ? "" : "s") · \(Format.size(freed)) freed on \(info.name)"
             + (folder.map { " · now in \($0.lastPathComponent)" } ?? "")

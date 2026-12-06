@@ -106,6 +106,10 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private var retry: Timer?
 
     private let table = NSTableView()
+    private let preview = PhoneMediaPreview()
+    private var previewWidth: NSLayoutConstraint!
+    private let previewToggle = NSButton()
+    private var previewOn: Bool { UserDefaults.standard.object(forKey: "phonePreview") as? Bool ?? true }
     private let filter = NSSearchField()
     private let status = NSTextField(labelWithString: "")
     private let progress = NSProgressIndicator()
@@ -160,9 +164,10 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             labelled("New Folder", "folder.badge.plus", #selector(newFolder)),
             labelled("Delete", "trash", #selector(deleteSelection)),
             labelled("Clean Up Phone…", "sparkles", #selector(cleanUp)),
-            NSView(), storagePopup, filter,   // back, up and the path are the tab's own toolbar and address bar
+            NSView(), storagePopup, filter, previewToggle,   // back, up and the path are the tab's own toolbar and address bar
         ])
         actions.spacing = 6
+        actions.setHuggingPriority(.required, for: .vertical)
 
         for (id, title, width) in [("name", "Name", 360.0), ("date", "Date modified", 170.0), ("size", "Size", 90.0), ("kind", "Type", 140.0)] {
             let c = NSTableColumn(identifier: .init(id))
@@ -216,7 +221,16 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         overlay.alignment = .centerX
         overlay.setViews([spinner, overlayText, overlayButton], in: .center)
 
-        for v in [actions, scroll, bottom, overlay] as [NSView] {
+        previewToggle.bezelStyle = .texturedRounded
+        previewToggle.setButtonType(.pushOnPushOff)
+        previewToggle.image = NSImage(systemSymbolName: "sidebar.right", accessibilityDescription: "Preview")
+        previewToggle.toolTip = "Show or hide the preview of photos and videos"
+        previewToggle.target = self
+        previewToggle.action = #selector(togglePreview)
+        previewToggle.state = previewOn ? .on : .off
+        previewWidth = preview.widthAnchor.constraint(equalToConstant: previewOn ? 340 : 0)
+        preview.isHidden = !previewOn
+        for v in [actions, scroll, bottom, overlay, preview] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(v)
         }
@@ -226,7 +240,11 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             actions.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
             scroll.topAnchor.constraint(equalTo: actions.bottomAnchor, constant: 8),
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: preview.leadingAnchor),
+            preview.topAnchor.constraint(equalTo: scroll.topAnchor),
+            preview.bottomAnchor.constraint(equalTo: scroll.bottomAnchor),
+            preview.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            previewWidth,
             bottom.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 6),
             bottom.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
             bottom.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
@@ -351,6 +369,7 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     /// than declare it gone; PhoneWatcher calls reappeared() when it returns.
     private func lost() {
         retry?.invalidate()
+        preview.clear()
         device = nil
         items = []; shown = []
         table.reloadData()
@@ -369,6 +388,7 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         guard !closed else { return }
         closed = true
         retry?.invalidate()
+        preview.clear()
         guard let d = device else { return }
         device = nil
         if busy { d.cancel() }
@@ -508,7 +528,24 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         return selected
     }
 
-    func tableViewSelectionDidChange(_ notification: Notification) { updateStatus(); updateButtons() }
+    func tableViewSelectionDidChange(_ notification: Notification) { updateStatus(); updateButtons(); updatePreview() }
+
+    @objc private func togglePreview() {
+        UserDefaults.standard.set(!previewOn, forKey: "phonePreview")
+        previewToggle.state = previewOn ? .on : .off
+        previewWidth.constant = previewOn ? 340 : 0
+        preview.isHidden = !previewOn
+        if previewOn { updatePreview() } else { preview.stopVideo() }
+    }
+
+    private func updatePreview() {
+        guard previewOn else { return }
+        let rows = table.selectedRowIndexes
+        guard rows.count == 1, let i = rows.first, shown.indices.contains(i), let d = device else {
+            return preview.clear(rows.count > 1 ? "\(rows.count) items selected" : "Select a photo or video to see it here.")
+        }
+        preview.show(shown[i], on: d)
+    }
 
     private func updateButtons() {
         let ready = device != nil && storage != nil && !busy
