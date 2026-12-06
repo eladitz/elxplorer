@@ -41,8 +41,10 @@ final class PhoneWatcher {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [self] in
             let now = MTPDeviceInfo.scan()
             let gone = devices.filter { d in !now.contains { $0.id == d.id } }
+            let changed = now.filter { d in !devices.contains(d) }
             devices = now
             gone.forEach { PhoneView.unplugged($0.id) }
+            changed.forEach { PhoneView.reappeared($0) }
             NotificationCenter.default.post(name: Self.changed, object: nil)
         }
     }
@@ -62,14 +64,23 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     static func unplugged(_ id: UInt64) {
         for v in live.allObjects where v.info.id == id { v.lost() }
+        if let s = sessions[id] { s.device.cancel(); s.device.queue.async { s.device.close() } }
         sessions[id] = nil
+    }
+
+    /// The phone is (back) on the bus, maybe under a new registry entry: tabs that lost it reconnect by themselves.
+    static func reappeared(_ info: MTPDeviceInfo) {
+        for v in live.allObjects where v.info.id == info.id && v.device == nil && !v.closed {
+            v.info = info
+            v.connect()
+        }
     }
 
     /// Tells the tab what to show in its address bar and title.
     var onChange: ((_ path: String) -> Void)?
     var name: String { info.name }
 
-    let info: MTPDeviceInfo
+    private(set) var info: MTPDeviceInfo
     private var device: MTPDevice?
     private var storage: MTPStorage?
     private var cleanPending = false
@@ -87,6 +98,11 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private var thumbs: [UInt32: NSImage] = [:]
     private var thumbWanted: Set<UInt32> = []
     private var busy = false
+    /// The last copy off the phone, by name (handles can change when the phone reconnects), to carry on with.
+    private struct CopyRequest { let folders: [String]; let names: [String]; let to: URL; let move: Bool }
+    private var lastCopy: CopyRequest?
+    private var resumeAfterReconnect: CopyRequest?
+    private var currentJob: CopyJob?
     private var retry: Timer?
 
     private let table = NSTableView()
@@ -238,7 +254,7 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private enum Blocked { case none, owner(pid_t), locked }
     private var blocked = Blocked.none
 
-    private func connect() {
+    fileprivate func connect() {
         retry?.invalidate()
         say("Connecting to \(info.name)…", spinning: true)
         let info = self.info
@@ -281,9 +297,23 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         storagePopup.removeAllItems()
         storagePopup.addItems(withTitles: list.map(\.name))
         storagePopup.isHidden = list.count < 2
-        storage = first
-        navigate([], record: false)
+        let previous = storage
+        storage = list.first { $0.id == previous?.id } ?? first
+        if path.isEmpty || previous == nil {
+            navigate([], record: false)
+        } else {
+            // Back after a disconnect: find the same folder again by name (the phone may have renumbered things).
+            let names = path.map(\.name), id = storage!.id
+            d.queue.async {
+                let chain = (try? Self.find(names, storage: id, on: d)) ?? []
+                DispatchQueue.main.async { MainActor.assumeIsolated { self.navigate(chain, record: false) } }
+            }
+        }
         if cleanPending { cleanPending = false; cleanUp() }
+        if let request = resumeAfterReconnect, let storage {
+            resumeAfterReconnect = nil
+            start(request, objects: nil, on: d, storage: storage)
+        }
     }
 
     private func recheckStorage() {
@@ -317,18 +347,22 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         }
     }
 
+    /// The phone left the USB bus. Often it's back a moment later (it re-plugs itself), so wait for it rather
+    /// than declare it gone; PhoneWatcher calls reappeared() when it returns.
     private func lost() {
         retry?.invalidate()
         device = nil
         items = []; shown = []
         table.reloadData()
-        say("\(info.name) was unplugged.")
-        overlayButton.isHidden = true
+        let wasCopying = busy
+        endTransfer(nil, quiet: true)
+        if wasCopying, let job = lastCopy { resumeAfterReconnect = job }
+        say("\(info.name) disconnected. Waiting for it to come back…\nIf it's still plugged in, unlock it; if not, plug it in again."
+            + (resumeAfterReconnect != nil ? "\nThe copy carries on from where it stopped once it's back." : ""), spinning: true)
         updateButtons()
-        endTransfer(nil)
     }
 
-    private var closed = false
+    fileprivate var closed = false
 
     /// The tab closed or went elsewhere: let go of the phone (when no other tab shows it).
     func close() {
@@ -625,6 +659,7 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     // MARK: Transfers
 
     private var transferStart = Date()
+    private var runToken = 0
 
     /// Runs `work` on the device's queue with the progress bar showing; `step` reports bytes done in this job.
     /// `work` returns what to do on the main thread when it finished.
@@ -642,6 +677,8 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         showButton.isHidden = true
         status.stringValue = title + "…"
         transferStart = Date()
+        runToken += 1
+        let token = runToken
         var lastShown = Date.distantPast
         let step: (UInt64) -> Void = { done in
             let now = Date()
@@ -649,6 +686,13 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             lastShown = now
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    if let job = self.currentJob {
+                        self.progress.isIndeterminate = false
+                        self.progress.maxValue = 1
+                        self.progress.doubleValue = job.fraction
+                        self.status.stringValue = job.line
+                        return
+                    }
                     self.progress.doubleValue = Double(done)
                     let seconds = max(Date().timeIntervalSince(self.transferStart), 0.1)
                     let rate = Double(done) / seconds
@@ -662,6 +706,8 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             let result = Result { try work(d, step) }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    // A copy that died with a disconnect may report after its resumed successor started: ignore it.
+                    guard token == self.runToken, self.device === d else { return }
                     switch result {
                     case .success(let then): self.endTransfer(nil); then?()
                     case .failure(let e): self.endTransfer(e)
@@ -675,14 +721,15 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         s < 60 ? "\(Int(s.rounded(.up))) s" : s < 3600 ? "\(Int((s / 60).rounded(.up))) min" : String(format: "%.1f h", s / 3600)
     }
 
-    private func endTransfer(_ error: Error?) {
+    private func endTransfer(_ error: Error?, quiet: Bool = false) {
+        guard busy || !quiet else { return }
         busy = false
         progress.isHidden = true
         progress.stopAnimation(nil)
         cancelButton.isHidden = true
         updateButtons()
         updateStatus()
-        if let error, (error as? MTPError)?.message != MTPError.cancelled.message, let window, window.isVisible {
+        if !quiet, device != nil, let error, (error as? MTPError)?.message != MTPError.cancelled.message, let window, window.isVisible {
             let alert = NSAlert()
             alert.messageText = "That didn't finish"
             alert.informativeText = error.localizedDescription
@@ -729,51 +776,131 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     func copy(_ chosen: [MTPObject], to folder: URL, move: Bool, done: ((Bool) -> Void)? = nil) {
-        let total = chosen.filter { !$0.isFolder }.reduce(UInt64(0)) { $0 + $1.size }
+        guard let d = device, !busy, let storage else { return }
+        let request = CopyRequest(folders: path.map(\.name), names: chosen.map(\.name), to: folder, move: move)
+        lastCopy = request
+        start(request, objects: chosen, on: d, storage: storage, done: done)
+    }
+
+    /// Runs a copy. With `objects` nil (carrying on after a reconnect) the items are found again by name.
+    private func start(_ request: CopyRequest, objects: [MTPObject]?, on d: MTPDevice, storage: MTPStorage, done: ((Bool) -> Void)? = nil) {
+        let folder = request.to, move = request.move
         let verb = move ? "Moving" : "Copying"
-        let title = chosen.count == 1 ? "\(verb) \(chosen[0].name)" : "\(verb) \(chosen.count) items"
-        run(title, total: total) { d, step in
+        let job = CopyJob(source: info.name, destination: folder, verb: verb, cancel: { [weak d] in d?.cancel() })
+        currentJob = job
+        CopyJobs.begin(job)
+        let title = request.names.count == 1 ? "\(verb) \(request.names[0])" : "\(verb) \(request.names.count) items"
+        run(title, total: 0) { d, step in
+            defer { DispatchQueue.main.async { MainActor.assumeIsolated { CopyJobs.end(job); if self.currentJob === job { self.currentJob = nil } } } }
+            var chosen = objects ?? []
+            if objects == nil {
+                let parent = try Self.find(request.folders, storage: storage.id, on: d).last?.handle ?? 0xFFFFFFFF
+                let here = try d.list(storage: storage.id, parent: parent)
+                chosen = request.names.compactMap { n in here.first { $0.name == n } }
+                if chosen.isEmpty { throw MTPError(message: "Those items aren't on the phone any more.") }
+            }
+            let all = try Self.expand(chosen, on: d)
+            let files = all.filter { !$0.0.isFolder }
+            job.add(files: files.count, bytes: files.reduce(UInt64(0)) { $0 + $1.0.size })
             var base: UInt64 = 0
             var tops: [URL] = []
             var made: [String: URL] = ["": folder]
             var copiedFiles = 0
-            var finished: [UInt32] = []
-            for (o, sub) in try Self.expand(chosen, on: d) {
+            for (o, sub) in all {
                 guard let parent = made[sub] else { continue }
                 if o.isFolder {
-                    let dir = FileOps.freeName(for: o.name, in: parent, copySuffix: false)
+                    // A folder of that name already there is filled in (that's how a copy carries on), not doubled.
+                    let dir = Self.folder(o.name, in: parent)
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                     made[sub + o.name + "/"] = dir
                     if sub.isEmpty { tops.append(dir) }
                     continue
                 }
-                let target = FileOps.freeName(for: o.name, in: parent, copySuffix: false)
-                try d.download(o, to: target) { step(base + $0) }
-                let size = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(UInt64.init) ?? 0
-                guard size == o.size else { throw MTPError(message: "\(o.name) arrived incomplete (\(size) of \(o.size) bytes). Nothing was deleted from the phone.") }
-                if let m = o.modified { try? FileManager.default.setAttributes([.modificationDate: m], ofItemAtPath: target.path) }
+                let (target, have) = Self.place(o, in: parent, on: d)
+                if have == o.size {
+                    job.skipped(o.size)
+                    step(base + o.size)
+                } else {
+                    job.starting(o.name)
+                    if have > 0 { job.resumed(have) }
+                    var last: UInt64 = 0
+                    try d.download(o, to: target, offset: have) { n in job.progress(n - last); last = n; step(base + have + n) }
+                    let size = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(UInt64.init) ?? 0
+                    guard size == o.size else { throw MTPError(message: "\(o.name) arrived incomplete (\(size) of \(o.size) bytes). Nothing was deleted from the phone.") }
+                    if let m = o.modified { try? FileManager.default.setAttributes([.modificationDate: m], ofItemAtPath: target.path) }
+                    job.fileDone()
+                }
                 base += o.size
                 copiedFiles += 1
-                finished.append(o.handle)
                 if sub.isEmpty { tops.append(target) }
             }
             if move {
                 // Only after everything arrived whole: delete the top items (a folder takes its contents with it).
                 for o in chosen { try d.delete(o.handle) }
             }
+            let skipped = job.snapshot.skipped
             return {
+                self.lastCopy = nil
                 self.lastCopied = tops.count == 1 ? tops[0] : folder
                 self.status.stringValue = "\(move ? "Moved" : "Copied") \(copiedFiles) file\(copiedFiles == 1 ? "" : "s") to \(folder.lastPathComponent)"
+                    + (skipped > 0 ? " (\(skipped) were already there)" : "")
                 self.showButton.isHidden = false
                 if move {
                     let gone = Set(chosen.map(\.handle))
                     self.items.removeAll { gone.contains($0.handle) }
                     self.applySort()
-                    self.status.stringValue = "Moved \(copiedFiles) file\(copiedFiles == 1 ? "" : "s") to \(folder.lastPathComponent)"
                 }
                 done?(true)
             }
         }
+    }
+
+    /// The folders named, from the top of the storage down.
+    private nonisolated static func find(_ names: [String], storage: UInt32, on d: MTPDevice) throws -> [MTPObject] {
+        var parent: UInt32 = 0xFFFFFFFF
+        var chain: [MTPObject] = []
+        for n in names {
+            guard let o = try d.list(storage: storage, parent: parent).first(where: { $0.name == n && $0.isFolder }) else {
+                throw MTPError(message: "The folder \(n) isn't on the phone any more.")
+            }
+            chain.append(o)
+            parent = o.handle
+        }
+        return chain
+    }
+
+    /// The Mac folder for a phone folder: the one already there if there is one.
+    private nonisolated static func folder(_ name: String, in parent: URL) -> URL {
+        let dir = parent.appendingPathComponent(name)
+        var isDir: ObjCBool = false
+        if !FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) || isDir.boolValue { return dir }
+        return FileOps.freeName(for: name, in: parent, copySuffix: false)
+    }
+
+    /// Where a phone file goes in `parent`, and how many of its bytes are already there: all of them (copied
+    /// before, skip it), some (a copy that was cut off, carry on), or none. Only counts when the start of what's
+    /// there matches the phone's file byte for byte; anything else of that name is left alone ("name 2").
+    private nonisolated static func place(_ o: MTPObject, in parent: URL, on d: MTPDevice) -> (URL, UInt64) {
+        let url = parent.appendingPathComponent(o.name)
+        guard let v = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey]) else { return (url, 0) }
+        let size = UInt64(v.fileSize ?? 0)
+        if v.isDirectory != true, size > 0, size <= o.size, Self.sameStart(url, o, size, on: d) { return (url, size) }
+        return (FileOps.freeName(for: o.name, in: parent, copySuffix: false), 0)
+    }
+
+    private nonisolated static func sameStart(_ url: URL, _ o: MTPObject, _ size: UInt64, on d: MTPDevice) -> Bool {
+        let n = Int(min(size, 65_536))
+        guard let h = try? FileHandle(forReadingFrom: url), let mine = try? h.read(upToCount: n) else { return false }
+        try? h.close()
+        guard let theirs = try? d.partial(o, offset: 0, length: UInt32(n)) else { return false }
+        if mine != theirs { return false }
+        // A whole file: check its end too.
+        guard size == o.size, size > UInt64(n) else { return true }
+        guard let h2 = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? h2.close() }
+        try? h2.seek(toOffset: size - UInt64(n))
+        guard let mineEnd = try? h2.read(upToCount: n), let theirEnd = try? d.partial(o, offset: size - UInt64(n), length: UInt32(n)) else { return false }
+        return mineEnd == theirEnd
     }
 
     @objc private func showCopied() {
@@ -985,29 +1112,62 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         Self.onMain { self.object(for: provider)?.name ?? "File" }
     }
 
+    /// Drags into the same folder share one job in that window's bottom bar; it ends with the last of them.
+    private static var dragJobs: [URL: (job: CopyJob, pending: Int)] = [:]
+
     nonisolated func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void) {
-        let (found, device) = Self.onMain { (self.object(for: provider), self.device) }
+        let (found, device, name) = Self.onMain { (self.object(for: provider), self.device, self.info.name) }
         guard let o = found, let d = device else { return completionHandler(MTPError(message: "That item is gone.")) }
+        let folder = url.deletingLastPathComponent().standardizedFileURL
+        let job: CopyJob = Self.onMain {
+            if let j = Self.dragJobs[folder] { Self.dragJobs[folder]!.pending += 1; return j.job }
+            let j = CopyJob(source: name, destination: folder, verb: "Copying", cancel: { [weak d] in d?.cancel() })
+            Self.dragJobs[folder] = (j, 1)
+            CopyJobs.begin(j)
+            return j
+        }
         DispatchQueue.main.async { MainActor.assumeIsolated { self.status.stringValue = "Copying \(o.name)…" } }
         let result = Result {
             try d.queue.sync {
-                if !o.isFolder { return try d.download(o, to: url) { _ in } }
+                func one(_ item: MTPObject, at target: URL) throws {
+                    // Carry on or skip when part or all of it is already there (a drag done again after a cut-off).
+                    var have: UInt64 = 0
+                    if let size = (try? target.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0,
+                       UInt64(size) <= item.size, Self.sameStart(target, item, UInt64(size), on: d) { have = UInt64(size) }
+                    if have == item.size { job.skipped(item.size); return }
+                    job.starting(item.name)
+                    if have > 0 { job.resumed(have) }
+                    var last: UInt64 = 0
+                    try d.download(item, to: target, offset: have) { n in job.progress(n - last); last = n }
+                    if let m = item.modified { try? FileManager.default.setAttributes([.modificationDate: m], ofItemAtPath: target.path) }
+                    job.fileDone()
+                }
+                if !o.isFolder { job.add(files: 1, bytes: o.size); return try one(o, at: url) }
                 var made: [String: URL] = ["": url]
                 try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-                for (item, sub) in try Self.expand(d.list(storage: o.storage, parent: o.handle), on: d) {
+                let all = try Self.expand(d.list(storage: o.storage, parent: o.handle), on: d)
+                let files = all.filter { !$0.0.isFolder }
+                job.add(files: files.count, bytes: files.reduce(UInt64(0)) { $0 + $1.0.size })
+                for (item, sub) in all {
                     guard let parent = made[sub] else { continue }
                     let target = parent.appendingPathComponent(item.name)
                     if item.isFolder {
                         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
                         made[sub + item.name + "/"] = target
                     } else {
-                        try d.download(item, to: target) { _ in }
-                        if let m = item.modified { try? FileManager.default.setAttributes([.modificationDate: m], ofItemAtPath: target.path) }
+                        try one(item, at: target)
                     }
                 }
             }
         }
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.updateStatus() } }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                if let j = Self.dragJobs[folder], j.job === job {
+                    if j.pending <= 1 { Self.dragJobs[folder] = nil; CopyJobs.end(job) } else { Self.dragJobs[folder]!.pending -= 1 }
+                }
+                self.updateStatus()
+            }
+        }
         if case .failure(let e) = result { completionHandler(e) } else { completionHandler(nil) }
     }
 

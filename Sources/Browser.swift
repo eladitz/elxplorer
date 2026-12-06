@@ -35,6 +35,11 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
     /// A phone shown in this tab instead of a folder (elxphone://<registry id>).
     private var phoneView: PhoneView?
     private let toolsBar = ToolsBar()
+    // The bottom bar while something is being copied into the folder shown: bar, what and how far, Stop.
+    private let copyStrip = NSStackView()
+    private let copyBar = NSProgressIndicator()
+    private let copyText = NSTextField(labelWithString: "")
+    private weak var shownJob: CopyJob?
     private let toolsToggle = NSButton()
     private var toolsOpen: Bool { UserDefaults.standard.object(forKey: "showToolsBar") as? Bool ?? true }
     private var phoneURL: URL?
@@ -218,10 +223,28 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
             toolsToggle.action = #selector(toggleTools(_:))
             updateToolsToggle()
         }
-        for v in [paneHeader, searchBar, split, status, focusLine, previewOpener] as [NSView] {
+        copyBar.style = .bar
+        copyBar.controlSize = .small
+        copyBar.isIndeterminate = false
+        copyBar.minValue = 0
+        copyBar.maxValue = 1
+        copyBar.widthAnchor.constraint(equalToConstant: 150).isActive = true
+        copyText.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        copyText.lineBreakMode = .byTruncatingTail
+        copyText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let stop = NSButton(image: NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Stop copying")!,
+                            target: self, action: #selector(stopCopy))
+        stop.isBordered = false
+        stop.contentTintColor = .secondaryLabelColor
+        stop.toolTip = "Stop (what arrived whole stays; copy again later to carry on)"
+        copyStrip.setViews([copyBar, copyText, stop], in: .leading)
+        copyStrip.spacing = 8
+        copyStrip.isHidden = true
+        for v in [paneHeader, searchBar, split, status, focusLine, previewOpener, copyStrip] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             pane.addSubview(v)
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(updateCopyStrip), name: CopyJobs.changed, object: nil)
         if host == nil { pane.addSubview(toolsBar); pane.addSubview(toolsToggle) }
         focusLine.wantsLayer = true
         focusLine.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
@@ -250,6 +273,9 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
             status.leadingAnchor.constraint(equalTo: pane.leadingAnchor, constant: 10),
             status.trailingAnchor.constraint(equalTo: pane.trailingAnchor, constant: -10),
             status.bottomAnchor.constraint(equalTo: pane.bottomAnchor, constant: -4),
+            copyStrip.leadingAnchor.constraint(equalTo: pane.leadingAnchor, constant: 10),
+            copyStrip.trailingAnchor.constraint(equalTo: pane.trailingAnchor, constant: -8),
+            copyStrip.centerYAnchor.constraint(equalTo: status.centerYAnchor),
         ])
         if host != nil {
             sidebar.scroll.isHidden = true
@@ -1085,6 +1111,21 @@ final class Browser: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NS
             }
         } catch { showError(error.localizedDescription) }
     }
+
+    // MARK: Copy progress in the bottom bar
+
+    @objc private func updateCopyStrip() {
+        let job = phoneURL == nil ? folder.flatMap { CopyJobs.into($0) } : nil
+        shownJob = job
+        copyStrip.isHidden = job == nil
+        status.isHidden = job != nil || phoneURL != nil
+        guard let job else { return }
+        copyBar.doubleValue = job.fraction
+        copyText.stringValue = job.line
+        copyText.toolTip = job.line
+    }
+
+    @objc private func stopCopy() { shownJob?.cancel() }
 
     // MARK: Tools drawer
 

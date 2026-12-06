@@ -22,12 +22,27 @@ enum Transfers {
     static func start(_ transfer: Transfer, done: @escaping (Transfer.Result) -> Void) -> Transfer {
         let row = TransferRow(transfer)
         rows.append(row)
+        // The window showing where it goes says so in its bottom bar too.
+        let into = transfer.plan.first.map { $0.to.deletingLastPathComponent() }
+        let job = into.map { dest in
+            CopyJob(source: transfer.plan.first.map { $0.from.deletingLastPathComponent().lastPathComponent } ?? "",
+                    destination: dest, verb: transfer.verb, cancel: { transfer.stop() })
+        }
+        if let job {
+            job.poll = { [weak transfer, weak job] in
+                guard let s = transfer?.status else { return }
+                job?.set(filesDone: s.filesDone, filesTotal: s.filesTotal, bytesDone: UInt64(max(0, s.bytesDone)),
+                         bytesTotal: UInt64(max(0, s.bytesTotal)), current: s.name)
+            }
+            CopyJobs.begin(job)
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             let result = transfer.run()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     rows.removeAll { $0 === row }
                     row.removeFromSuperview()
+                    if let job { CopyJobs.end(job) }
                     refresh()
                     done(result)
                 }

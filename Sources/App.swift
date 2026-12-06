@@ -81,6 +81,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        // `--snapshot-copy out.png`: a window whose folder a (made-up) phone copy is going into, for the bottom bar.
+        if let i = args.firstIndex(of: "--snapshot-copy"), i + 1 < args.count {
+            let browser = newWindow(Home.url)
+            browser.window?.setContentSize(NSSize(width: 1100, height: 500))
+            let job = CopyJob(source: "Pixel 7", destination: Home.url, verb: "Copying", cancel: {})
+            job.add(files: 340, bytes: 8_400_000_000)
+            for _ in 0..<12 { job.fileDone() }
+            job.skipped(900_000_000)
+            job.progress(300_000_000)
+            job.starting("PXL_20261204_181203.mp4")
+            CopyJobs.begin(job)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                if let frame = browser.window?.contentView?.superview, let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) {
+                    frame.cacheDisplay(in: frame.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+                }
+                exit(0)
+            }
+            return
+        }
         // `--snapshot-tools out.png`: a window with the Tools drawer open.
         if let i = args.firstIndex(of: "--snapshot-tools"), i + 1 < args.count {
             let browser = newWindow(Home.url)

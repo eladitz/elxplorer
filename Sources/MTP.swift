@@ -53,7 +53,10 @@ struct MTPError: LocalizedError {
 
 /// A phone or camera that is plugged in, as the USB registry lists it (not yet opened).
 struct MTPDeviceInfo: Equatable {
-    let id: UInt64          // registry entry ID of the interface
+    /// The phone itself: its USB serial number (with vendor and product), so it stays the same phone when it
+    /// drops off the bus and comes back (it does, e.g. after a crash or when its USB mode changes).
+    let id: UInt64
+    let entry: UInt64       // registry entry ID of the interface right now (changes on every reconnect)
     let name: String
     let owner: String?      // "pid 3006, Android File Tra" when another program holds it
 
@@ -77,8 +80,8 @@ struct MTPDeviceInfo: Equatable {
     }
 
     static func info(_ s: io_service_t) -> MTPDeviceInfo? {
-        var id: UInt64 = 0
-        IORegistryEntryGetRegistryEntryID(s, &id)
+        var entry: UInt64 = 0
+        IORegistryEntryGetRegistryEntryID(s, &entry)
         func prop(_ entry: io_registry_entry_t, _ key: String) -> Any? {
             IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
         }
@@ -87,11 +90,18 @@ struct MTPDeviceInfo: Equatable {
         defer { if device != 0 { IOObjectRelease(device) } }
         let name = (prop(s, "USB Product Name") ?? (device != 0 ? prop(device, "USB Product Name") : nil)) as? String ?? "Phone"
         let owner = (device != 0 ? prop(device, "UsbExclusiveOwner") : nil) as? String ?? prop(s, "UsbExclusiveOwner") as? String
-        return MTPDeviceInfo(id: id, name: name, owner: owner)
+        // FNV-1a of vendor, product and serial: stable across reconnects and launches.
+        let serial = (device != 0 ? prop(device, "USB Serial Number") ?? prop(device, "kUSBSerialNumberString") : nil) as? String
+        var id = UInt64(entry)
+        if let serial, !serial.isEmpty {
+            let key = "\((device != 0 ? prop(device, "idVendor") : nil) as? Int ?? 0):\((device != 0 ? prop(device, "idProduct") : nil) as? Int ?? 0):\(serial)"
+            id = key.utf8.reduce(UInt64(0xcbf29ce484222325)) { ($0 ^ UInt64($1)) &* 0x100000001b3 } & 0x7FFF_FFFF_FFFF_FFFF
+        }
+        return MTPDeviceInfo(id: id, entry: entry, name: name, owner: owner)
     }
 
-    static func service(_ id: UInt64) -> io_service_t {
-        IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(id))
+    static func service(_ entry: UInt64) -> io_service_t {
+        IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(entry))
     }
 }
 
@@ -116,7 +126,7 @@ final class MTPDevice: @unchecked Sendable {
 
     init(_ info: MTPDeviceInfo) throws {
         self.info = info
-        let service = MTPDeviceInfo.service(info.id)
+        let service = MTPDeviceInfo.service(info.entry)
         guard service != 0 else { throw MTPError(message: "\(info.name) was unplugged.") }
         defer { IOObjectRelease(service) }
         do {
@@ -231,29 +241,47 @@ final class MTPDevice: @unchecked Sendable {
     }
 
     /// Copies a file from the phone to `url`. `progress` gets bytes done so far.
-    func download(_ object: MTPObject, to url: URL, progress: @escaping (UInt64) -> Void) throws {
-        FileManager.default.createFile(atPath: url.path, contents: nil)
+    /// Copies a file off the phone. With `offset`, `url` already holds that many bytes of it (a copy that was cut
+    /// off) and only the rest is read. `progress` gets the bytes written by this call. If the phone goes away
+    /// halfway the part that arrived stays, so the copy can carry on later; a Cancel removes it.
+    func download(_ object: MTPObject, to url: URL, offset: UInt64 = 0, progress: @escaping (UInt64) -> Void) throws {
+        if offset == 0 || !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+        }
         let out = try FileHandle(forWritingTo: url)
-        var done: UInt64 = 0
+        var at = offset < object.size ? offset : 0
+        try out.truncate(atOffset: at)
+        try out.seek(toOffset: at)
+        let start = at
         do {
-            if object.size >= 0xFFFFFFFF && supported.contains(0x95C1) {
-                // Over 4 GB: in pieces, because a single transfer can't state its length.
+            if at > 0 || (object.size >= 0xFFFFFFFF && supported.contains(0x95C1)) {
+                // In pieces from where it is (and over 4 GB, because a single transfer can't state its length).
                 let piece: UInt64 = 256 << 20
-                while done < object.size {
-                    let n = min(piece, object.size - done)
-                    try transaction(0x95C1, [object.handle, UInt32(truncatingIfNeeded: done), UInt32(done >> 32), UInt32(n)]) { data in
-                        out.write(data); done += UInt64(data.count); progress(done)
+                while at < object.size {
+                    let n = min(piece, object.size - at)
+                    let before = at
+                    if supported.contains(0x95C1) {
+                        try transaction(0x95C1, [object.handle, UInt32(truncatingIfNeeded: at), UInt32(at >> 32), UInt32(n)]) { data in
+                            out.write(data); at += UInt64(data.count); progress(at - start)
+                        }
+                    } else {
+                        guard at + n <= 0xFFFFFFFF else { throw MTPError(message: "The phone can't carry on past 4 GB; copy \(object.name) again from the start.") }
+                        try transaction(0x101B, [object.handle, UInt32(at), UInt32(n)]) { data in
+                            out.write(data); at += UInt64(data.count); progress(at - start)
+                        }
                     }
+                    if at == before { throw MTPError(message: "\(object.name) stopped arriving.") }
                 }
             } else {
                 try transaction(0x1009, [object.handle]) { data in
-                    out.write(data); done += UInt64(data.count); progress(done)
+                    out.write(data); at += UInt64(data.count); progress(at - start)
                 }
             }
             try out.close()
         } catch {
             try? out.close()
-            try? FileManager.default.removeItem(at: url)
+            let cancelled = (error as? MTPError)?.message == MTPError.cancelled.message
+            if cancelled || at == 0 { try? FileManager.default.removeItem(at: url) }
             throw error
         }
     }
