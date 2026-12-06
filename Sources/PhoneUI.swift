@@ -790,6 +790,7 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         currentJob = job
         CopyJobs.begin(job)
         let title = request.names.count == 1 ? "\(verb) \(request.names[0])" : "\(verb) \(request.names.count) items"
+        let asker = ConflictAsker(), source = info.name
         run(title, total: 0) { d, step in
             defer { DispatchQueue.main.async { MainActor.assumeIsolated { CopyJobs.end(job); if self.currentJob === job { self.currentJob = nil } } } }
             var chosen = objects ?? []
@@ -816,7 +817,12 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     if sub.isEmpty { tops.append(dir) }
                     continue
                 }
-                let (target, have) = Self.place(o, in: parent, on: d)
+                guard let (target, have) = try Self.place(o, in: parent, on: d, asker: asker, source: source) else {
+                    job.skipped(0)
+                    base += o.size
+                    step(base)
+                    continue
+                }
                 if have == o.size {
                     job.skipped(o.size)
                     step(base + o.size)
@@ -878,14 +884,21 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     /// Where a phone file goes in `parent`, and how many of its bytes are already there: all of them (copied
-    /// before, skip it), some (a copy that was cut off, carry on), or none. Only counts when the start of what's
-    /// there matches the phone's file byte for byte; anything else of that name is left alone ("name 2").
-    private nonisolated static func place(_ o: MTPObject, in parent: URL, on d: MTPDevice) -> (URL, UInt64) {
+    /// before: skip it), some (a copy that was cut off: carry on), or none. That only counts when what's there
+    /// matches the phone's file byte for byte at its start (and end, when whole). Anything else of that name is
+    /// a real clash and the person is asked. nil = skip it.
+    private nonisolated static func place(_ o: MTPObject, in parent: URL, on d: MTPDevice, asker: ConflictAsker, source: String) throws -> (URL, UInt64)? {
         let url = parent.appendingPathComponent(o.name)
         guard let v = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey]) else { return (url, 0) }
+        if v.isDirectory == true { return (FileOps.freeName(for: o.name, in: parent, copySuffix: false), 0) }   // a folder of that name: never replaced
         let size = UInt64(v.fileSize ?? 0)
-        if v.isDirectory != true, size > 0, size <= o.size, Self.sameStart(url, o, size, on: d) { return (url, size) }
-        return (FileOps.freeName(for: o.name, in: parent, copySuffix: false), 0)
+        if size > 0, size <= o.size, Self.sameStart(url, o, size, on: d) { return (url, size) }
+        switch asker.ask(o.name, in: parent, existing: url, incoming: (o.size, o.modified), source: source) {
+        case .replace: return (url, 0)
+        case .skip: return nil
+        case .keepBoth: return (FileOps.freeName(for: o.name, in: parent, copySuffix: false), 0)
+        case .stop: throw MTPError.cancelled
+        }
     }
 
     private nonisolated static func sameStart(_ url: URL, _ o: MTPObject, _ size: UInt64, on d: MTPDevice) -> Bool {
@@ -1103,8 +1116,9 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         guard shown.indices.contains(row), device != nil else { return nil }
         let o = shown[row]
         let type = o.isFolder ? UTType.folder : (UTType(filenameExtension: o.ext) ?? .data)
-        let provider = NSFilePromiseProvider(fileType: type.identifier, delegate: self)
+        let provider = PhonePromise(fileType: type.identifier, delegate: self)
         provider.userInfo = ["handle": o.handle]
+        provider.token = "\(info.id):\(o.handle)"
         return provider
     }
 
@@ -1127,13 +1141,24 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             return j
         }
         DispatchQueue.main.async { MainActor.assumeIsolated { self.status.stringValue = "Copying \(o.name)…" } }
+        let asker = ConflictAsker()
+        // macOS names the drop "Name 2" when Name is taken. If Name is this same item (a folder to fill in, or the
+        // same file whole or half-copied), carry on there instead, and leave nothing behind as "Name 2".
+        var url = url
+        let original = folder.appendingPathComponent(o.name)
+        if url.lastPathComponent != o.name, let v = try? original.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey]) {
+            let size = UInt64(v.fileSize ?? 0)
+            let same = o.isFolder ? v.isDirectory == true
+                : v.isDirectory != true && size > 0 && size <= o.size && d.queue.sync { Self.sameStart(original, o, size, on: d) }
+            if same { url = original }
+        }
         let result = Result {
             try d.queue.sync {
-                func one(_ item: MTPObject, at target: URL) throws {
-                    // Carry on or skip when part or all of it is already there (a drag done again after a cut-off).
-                    var have: UInt64 = 0
-                    if let size = (try? target.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0,
-                       UInt64(size) <= item.size, Self.sameStart(target, item, UInt64(size), on: d) { have = UInt64(size) }
+                func one(_ item: MTPObject, at proposed: URL) throws {
+                    let parent = proposed.deletingLastPathComponent()
+                    guard var (target, have) = try Self.place(item, in: parent, on: d, asker: asker, source: name) else { job.skipped(0); return }
+                    // "Keep Both" on the dropped item itself: use the name macOS already picked for it.
+                    if have == 0, target.lastPathComponent != item.name, proposed.lastPathComponent != item.name { target = proposed }
                     if have == item.size { job.skipped(item.size); return }
                     job.starting(item.name)
                     if have > 0 { job.resumed(have) }
@@ -1184,6 +1209,22 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         return DispatchQueue.main.sync { MainActor.assumeIsolated(work) }
     }
 
+    /// Phone items dropped on an Elxplorer folder: copied by Elxplorer itself (folders filled in, copies carried
+    /// on, clashes asked about) rather than through macOS, which renames clashes "Name 2" without asking.
+    static func drop(_ tokens: [String], into folder: URL) -> Bool {
+        let pairs = tokens.compactMap { t -> (UInt64, UInt32)? in
+            let p = t.split(separator: ":")
+            guard p.count == 2, let id = UInt64(p[0]), let h = UInt32(p[1]) else { return nil }
+            return (id, h)
+        }
+        guard let id = pairs.first?.0, let view = live.allObjects.first(where: { $0.info.id == id && $0.device != nil && !$0.busy }) else { return false }
+        let handles = Set(pairs.map(\.1))
+        let objects = view.items.filter { handles.contains($0.handle) }
+        guard !objects.isEmpty else { return false }
+        view.copy(objects, to: folder, move: false)
+        return true
+    }
+
     private func object(for provider: NSFilePromiseProvider) -> MTPObject? {
         guard let handle = (provider.userInfo as? [String: UInt32])?["handle"] else { return nil }
         return items.first { $0.handle == handle }
@@ -1207,4 +1248,16 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
 private extension String {
     var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
+}
+
+/// A phone item being dragged: a file promise for other apps, plus a note Elxplorer's own folders recognise.
+final class PhonePromise: NSFilePromiseProvider {
+    static let type = NSPasteboard.PasteboardType("com.itzkin.elxplorer.phone-item")
+    var token = ""
+    override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
+        super.writableTypes(for: pasteboard) + [Self.type]
+    }
+    override func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
+        type == Self.type ? token : super.pasteboardPropertyList(forType: type)
+    }
 }

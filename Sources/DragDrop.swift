@@ -17,8 +17,10 @@ enum DropIntent {
 
     /// Asks for promised files to be written into `folder`, which the folder's watcher then picks up. False when this drag holds none.
     static func receivePromises(_ info: NSDraggingInfo, into folder: URL?) -> Bool {
-        guard let folder, hasPromises(info),
-              let receivers = info.draggingPasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self]) as? [NSFilePromiseReceiver] else { return false }
+        guard let folder, hasPromises(info) else { return false }
+        let phone = info.draggingPasteboard.pasteboardItems?.compactMap { $0.string(forType: PhonePromise.type) } ?? []
+        if !phone.isEmpty, PhoneView.drop(phone, into: folder) { return true }
+        guard let receivers = info.draggingPasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self]) as? [NSFilePromiseReceiver] else { return false }
         for receiver in receivers {
             receiver.receivePromisedFiles(atDestination: folder, options: [:], operationQueue: promiseQueue) { _, _ in }
         }

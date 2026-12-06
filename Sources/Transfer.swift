@@ -27,6 +27,7 @@ final class Transfer: @unchecked Sendable {
     var cloning = true             // tests turn these off to exercise the slow paths on one disk
     var sameDiskMoves = true
     private let lock = NSLock()
+    private let asker = ConflictAsker()
     private var current = Status()
     private var stopFlag = false
 
@@ -63,7 +64,7 @@ final class Transfer: @unchecked Sendable {
         var bytes: Int64 = 0, files = 0
         for item in plan {
             if isStopped { break }
-            if move, sameDiskMoves, Self.sameDisk(item.from, item.to.deletingLastPathComponent()) { renames.insert(item.from.path); continue }
+            if move, sameDiskMoves, !Self.exists(item.to), Self.sameDisk(item.from, item.to.deletingLastPathComponent()) { renames.insert(item.from.path); continue }
             let (b, f) = measure(item.from)
             bytes += b; files += f
             update { $0.bytesTotal = bytes; $0.filesTotal = files }
@@ -71,22 +72,23 @@ final class Transfer: @unchecked Sendable {
         update { $0.preparing = false }
         for item in plan {
             if isStopped { result.stopped = true; break }
-            if (try? fm.attributesOfItem(atPath: item.to.path)) != nil { result.skipped += 1; continue }
             update { $0.name = item.from.lastPathComponent }
+            // Something already there (a folder being filled in) is never removed on failure; neither is what a
+            // move already moved (its originals are gone by then).
+            let existed = Self.exists(item.to)
             do {
                 if renames.contains(item.from.path) {
                     try fm.moveItem(at: item.from, to: item.to)
                 } else {
-                    try copy(item.from, to: item.to)
-                    if move { try fm.removeItem(at: item.from) }
+                    try copy(item.from, to: item.to)   // a move deletes each original once its copy is whole
                 }
                 result.made.append(item.to)
             } catch is Stopped {
-                try? Self.forceRemove(item.to)
+                if !existed && !move { try? Self.forceRemove(item.to) }
                 result.stopped = true
                 break
             } catch {
-                try? Self.forceRemove(item.to)
+                if !existed && !move { try? Self.forceRemove(item.to) }
                 result.errors.append("\(item.from.lastPathComponent): \(error.localizedDescription)")
             }
         }
@@ -105,22 +107,71 @@ final class Transfer: @unchecked Sendable {
         return (bytes, files)
     }
 
-    private func copy(_ from: URL, to: URL) throws {
+    static func exists(_ url: URL) -> Bool { (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil }
+
+    /// Something of this name is already where a file is going. Nil = leave it (skipped); else where to write.
+    private func resolve(_ from: URL, _ to: URL, size: Int64) throws -> URL? {
+        let fm = FileManager.default
+        let mine = try? from.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let theirs = try? to.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey])
+        // The same file, already copied (same size and same modified date): nothing to do.
+        if theirs?.isDirectory != true, theirs?.fileSize == mine?.fileSize, let a = theirs?.contentModificationDate,
+           let b = mine?.contentModificationDate, abs(a.timeIntervalSince(b)) < 2 {
+            update { $0.bytesDone += size; $0.filesDone += 1 }
+            if move { try fm.removeItem(at: from) }
+            return nil
+        }
+        let source = from.deletingLastPathComponent().lastPathComponent
+        switch asker.ask(to.lastPathComponent, in: to.deletingLastPathComponent(), existing: to,
+                         incoming: (UInt64(max(0, size)), mine?.contentModificationDate), source: source) {
+        case .replace:
+            if theirs?.isDirectory == true { return FileOps.freeName(for: to.lastPathComponent, in: to.deletingLastPathComponent(), copySuffix: false) }
+            try fm.trashItem(at: to, resultingItemURL: nil)   // replaced, but recoverable from the Trash
+            return to
+        case .skip:
+            update { $0.bytesDone += size; $0.filesDone += 1 }
+            return nil
+        case .keepBoth: return FileOps.freeName(for: to.lastPathComponent, in: to.deletingLastPathComponent(), copySuffix: false)
+        case .stop: throw Stopped()
+        }
+    }
+
+    private func copy(_ from: URL, to proposed: URL) throws {
         if isStopped { throw Stopped() }
         let fm = FileManager.default
+        var to = proposed
         let v = try from.resourceValues(forKeys: Self.keys)
         if v.isSymbolicLink == true {
+            if Self.exists(to) { guard let free = try resolve(from, to, size: 0) else { return }; to = free }
             try fm.createSymbolicLink(atPath: to.path, withDestinationPath: fm.destinationOfSymbolicLink(atPath: from.path))
+            if move { try fm.removeItem(at: from) }
             update { $0.filesDone += 1 }
         } else if v.isDirectory == true {
-            try fm.createDirectory(at: to, withIntermediateDirectories: false)
+            var isDir: ObjCBool = false
+            let merging = fm.fileExists(atPath: to.path, isDirectory: &isDir) && isDir.boolValue
+            if !merging {
+                if Self.exists(to) { to = FileOps.freeName(for: to.lastPathComponent, in: to.deletingLastPathComponent(), copySuffix: false) }
+                try fm.createDirectory(at: to, withIntermediateDirectories: false)
+            }
             // Writable until it's full, whatever the original's permissions say; they're copied at the end.
             for child in try fm.contentsOfDirectory(at: from, includingPropertiesForKeys: Array(Self.keys), options: []) {
                 try copy(child, to: to.appendingPathComponent(child.lastPathComponent))
             }
-            guard copyfile(from.path, to.path, nil, copyfile_flags_t(COPYFILE_METADATA | COPYFILE_STAT)) == 0 else { throw Self.posixError() }
+            if !merging {
+                guard copyfile(from.path, to.path, nil, copyfile_flags_t(COPYFILE_METADATA | COPYFILE_STAT)) == 0 else { throw Self.posixError() }
+            }
+            // A move takes the folder away once everything in it went (what was skipped stays, and so does it).
+            if move, (try? fm.contentsOfDirectory(atPath: from.path))?.isEmpty == true { try fm.removeItem(at: from) }
         } else if v.isRegularFile == true {
-            try copyFile(from, to: to, size: Int64(v.fileSize ?? 0))
+            let size = Int64(v.fileSize ?? 0)
+            if Self.exists(to) { guard let free = try resolve(from, to, size: size) else { return }; to = free }
+            do {
+                try copyFile(from, to: to, size: size)
+            } catch {
+                try? fm.removeItem(at: to)   // only the half-written file this copy made
+                throw error
+            }
+            if move { try fm.removeItem(at: from) }
         } else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "It isn't a regular file, so it can't be copied."])
         }

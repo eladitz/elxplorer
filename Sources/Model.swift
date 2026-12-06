@@ -394,7 +394,10 @@ enum FileOps {
             if folder.standardizedFileURL.path.hasPrefix(url.standardizedFileURL.path + "/") || folder.standardizedFileURL == url.standardizedFileURL {
                 throw FileError("Can't put \(url.lastPathComponent) inside itself.")
             }
-            let target = freeName(for: url.lastPathComponent, in: folder, copySuffix: !move, taken: taken)
+            // Duplicating in place gets "- Copy". Into another folder it keeps its name: a folder of that name is
+            // filled in and clashing files are asked about when the copy runs (Transfer), never renamed by guess.
+            let target = sameFolder ? freeName(for: url.lastPathComponent, in: folder, copySuffix: true, taken: taken)
+                                    : folder.appendingPathComponent(url.lastPathComponent)
             taken.insert(target.path)
             plan.append((url, target))
         }
