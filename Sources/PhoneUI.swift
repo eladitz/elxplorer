@@ -982,11 +982,11 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     nonisolated func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
-        MainActor.assumeIsolated { object(for: provider)?.name ?? "File" }
+        Self.onMain { self.object(for: provider)?.name ?? "File" }
     }
 
     nonisolated func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void) {
-        let (found, device) = DispatchQueue.main.sync { MainActor.assumeIsolated { (self.object(for: provider), self.device) } }
+        let (found, device) = Self.onMain { (self.object(for: provider), self.device) }
         guard let o = found, let d = device else { return completionHandler(MTPError(message: "That item is gone.")) }
         DispatchQueue.main.async { MainActor.assumeIsolated { self.status.stringValue = "Copying \(o.name)…" } }
         let result = Result {
@@ -1011,9 +1011,17 @@ final class PhoneView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         if case .failure(let e) = result { completionHandler(e) } else { completionHandler(nil) }
     }
 
-    private let promiseQueue: OperationQueue = { let q = OperationQueue(); q.qualityOfService = .userInitiated; return q }()
-    nonisolated func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
-        MainActor.assumeIsolated { promiseQueue }
+    // AppKit asks for the queue (and the names) from its file-coordination threads, not the main one: answering
+    // must not insist on the main thread (that crashed, 2026-12-06).
+    private nonisolated(unsafe) static let promiseQueue: OperationQueue = {
+        let q = OperationQueue(); q.qualityOfService = .userInitiated; return q
+    }()
+    nonisolated func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue { Self.promiseQueue }
+
+    /// Runs on the main thread whichever thread asks, without deadlocking when that already is the main thread.
+    private nonisolated static func onMain<T>(_ work: @MainActor () -> T) -> T {
+        if Thread.isMainThread { return MainActor.assumeIsolated(work) }
+        return DispatchQueue.main.sync { MainActor.assumeIsolated(work) }
     }
 
     private func object(for provider: NSFilePromiseProvider) -> MTPObject? {
