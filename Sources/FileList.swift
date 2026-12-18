@@ -43,7 +43,9 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
     let grid = FileGrid()
     private(set) var rows: [Row] = []
     private var searching = false
-    private var renaming: FileItem?
+    private(set) var renaming: FileItem?
+    private var waiting: (rows: [Row], searching: Bool)?   // a refresh that came in while renaming
+    private var slowClick: DispatchWorkItem?
     private var applyingSort = false   // the table also reports sort changes it makes itself (e.g. restoring columns)
     /// While folders are being compared: what to say about a file, and in what colour.
     var compareMark: ((URL) -> (String, NSColor)?)? {
@@ -154,6 +156,12 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
     // MARK: Content
 
     func setRows(_ rows: [Row], searching: Bool) {
+        if let item = renaming {
+            // The folder changed while a name is being typed: wait, or the half-typed name would be saved.
+            if rows.contains(where: { $0.item?.url == item.url }) { waiting = (rows, searching); return }
+            cancelRename()   // another folder, or the file is gone
+        }
+        waiting = nil
         let keep = Set(selectedItems.map(\.url))
         // Show or hide the Folder column while the table still describes the old rows: toggling a
         // column redraws the visible rows immediately.
@@ -221,6 +229,7 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
     }
 
     func redrawVisible() {
+        guard renaming == nil else { return }
         table.reloadData()
         grid.reloadData()
     }
@@ -231,34 +240,32 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
         host?.open([item])
     }
 
-    // MARK: Rename (F2)
+    // MARK: Rename (F2, or a click on the name of what's already selected)
 
     func beginRename(_ item: FileItem? = nil) {
-        guard let item = item ?? selectedItems.first else { return }
+        cancelSlowClick()
+        guard let item = item ?? selectedItems.first, let row = rows.firstIndex(where: { $0.item === item }) else { return }
+        let found: NSTextField?
         if isGrid {
-            // The grid has no in-place editor; a small prompt does the job.
-            let alert = NSAlert()
-            alert.messageText = "Rename"
-            let field = NSTextField(string: item.name)
-            field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
-            alert.accessoryView = field
-            alert.addButton(withTitle: "Rename")
-            alert.addButton(withTitle: "Cancel")
-            alert.window.initialFirstResponder = field
-            if alert.runModal() == .alertFirstButtonReturn { host?.rename(item, to: field.stringValue) }
-            return
+            let path = IndexPath(item: row, section: 0)
+            grid.selectionIndexPaths = [path]
+            grid.scrollToItems(at: [path], scrollPosition: .nearestHorizontalEdge)
+            grid.layoutSubtreeIfNeeded()
+            let icon = grid.item(at: path) as? IconItem
+            icon?.editing(true)
+            found = icon?.textField
+        } else {
+            table.selectRowIndexes([row], byExtendingSelection: false)
+            table.scrollRowToVisible(row)
+            let column = table.column(withIdentifier: .init("name"))
+            found = column < 0 ? nil : (table.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView)?.textField
         }
-        guard let row = rows.firstIndex(where: { $0.item === item }) else { return }
+        guard let field = found else { return }
         renaming = item
-        table.selectRowIndexes([row], byExtendingSelection: false)
-        table.scrollRowToVisible(row)
-        let column = table.column(withIdentifier: .init("name"))
-        guard column >= 0, let cell = table.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView,
-              let field = cell.textField else { return }
         field.stringValue = item.name   // edit the full name, extension included
         field.isEditable = true
         field.delegate = self
-        table.window?.makeFirstResponder(field)
+        field.window?.makeFirstResponder(field)
         // Select the name without its extension, like Windows.
         let base = item.isFolder ? item.name : (item.name as NSString).deletingPathExtension
         field.currentEditor()?.selectedRange = NSRange(location: 0, length: (base as NSString).length)
@@ -266,21 +273,63 @@ final class FileList: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
 
     func controlTextDidEndEditing(_ note: Notification) {
         guard let field = note.object as? NSTextField, let item = renaming else { return }
-        field.isEditable = false
-        renaming = nil
+        let name = field.stringValue
         let movement = (note.userInfo?["NSTextMovement"] as? Int) ?? 0
-        if movement == NSTextMovement.cancel.rawValue || field.stringValue == item.name {
-            field.stringValue = item.displayName
-        } else {
-            host?.rename(item, to: field.stringValue)
-        }
-        table.window?.makeFirstResponder(table)
+        field.isEditable = false
+        field.isSelectable = false
+        field.stringValue = item.displayName
+        if isGrid, let row = rows.firstIndex(where: { $0.item === item }) { (grid.item(at: IndexPath(item: row, section: 0)) as? IconItem)?.editing(false) }
+        renaming = nil
+        if let waiting { setRows(waiting.rows, searching: waiting.searching) }
+        if movement != NSTextMovement.cancel.rawValue, name != item.name { host?.rename(item, to: name) }
+        focusView.window?.makeFirstResponder(focusView)
     }
+
+    private func cancelRename() {
+        guard let item = renaming, let editor = focusView.window?.firstResponder as? NSTextView,
+              let field = editor.delegate as? NSTextField else { renaming = nil; return }
+        field.stringValue = item.name
+        field.window?.makeFirstResponder(focusView)   // ends editing with no change
+    }
+
+    /// What a press would rename if it turns out to be a single click: the one selected file, pressed on its icon
+    /// or name, in a list you were already using (a click that only brings the window or list forward doesn't count).
+    func renameTarget(_ event: NSEvent) -> FileItem? {
+        cancelSlowClick()
+        guard event.clickCount == 1, event.modifierFlags.isDisjoint(with: [.command, .shift, .option, .control]),
+              renaming == nil, let window = focusView.window, window.isKeyWindow, window.firstResponder === focusView,
+              highlighted.count == 1, let item = selectedItems.first,
+              let row = rows.firstIndex(where: { $0.item === item }) else { return nil }
+        if isGrid {
+            guard let icon = grid.item(at: IndexPath(item: row, section: 0)) else { return nil }
+            let point = icon.view.convert(event.locationInWindow, from: nil)
+            return [icon.imageView, icon.textField].contains { $0?.frame.contains(point) == true } ? item : nil
+        }
+        let column = table.column(withIdentifier: .init("name"))
+        guard column >= 0, let cell = table.view(atColumn: column, row: row, makeIfNecessary: false) as? NSTableCellView,
+              let field = cell.textField else { return nil }
+        let point = cell.convert(event.locationInWindow, from: nil)
+        let end = field.frame.minX + min(field.frame.width, field.cell?.cellSize.width ?? 0) + 4   // not the empty space after a short name
+        return cell.bounds.contains(point) && point.x <= end ? item : nil
+    }
+
+    /// Renames once it's clear the click wasn't the first half of a double-click.
+    func renameAfterClick(_ item: FileItem) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.focusView.window?.isKeyWindow == true, self.focusView.window?.firstResponder === self.focusView,
+                  let now = self.selectedItems.first, self.highlighted.count == 1, now.url == item.url else { return }
+            self.beginRename(now)
+        }
+        slowClick = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval, execute: work)
+    }
+
+    func cancelSlowClick() { slowClick?.cancel(); slowClick = nil }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         if selector == #selector(NSResponder.cancelOperation(_:)), let item = renaming {
             (control as? NSTextField)?.stringValue = item.name
-            textView.window?.makeFirstResponder(table)   // ends editing with no change
+            textView.window?.makeFirstResponder(focusView)   // ends editing with no change
             return true
         }
         return false
@@ -503,6 +552,7 @@ extension FileList: NSMenuDelegate {
 @MainActor
 private func handleKey(_ event: NSEvent, list: FileList?) -> Bool {
     guard let list, let host = list.host else { return false }
+    list.cancelSlowClick()
     let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
     switch event.keyCode {
     case 36, 76:   // Return / Enter: open
@@ -522,8 +572,21 @@ private func handleKey(_ event: NSEvent, list: FileList?) -> Bool {
     }
 }
 
+/// Runs a list's own mouse handling, which lasts until the button comes up, then renames if it was a plain click.
+@MainActor
+private func press(_ event: NSEvent, list: FileList?, handle: () -> Void) {
+    let target = list?.renameTarget(event)
+    let start = NSEvent.mouseLocation
+    handle()
+    let end = NSEvent.mouseLocation
+    guard let list, let target, NSEvent.pressedMouseButtons & 1 == 0, hypot(end.x - start.x, end.y - start.y) < 4 else { return }   // not a drag
+    list.renameAfterClick(target)
+}
+
 final class FileTable: NSTableView {
     weak var list: FileList?
+
+    override func mouseDown(with event: NSEvent) { press(event, list: list) { super.mouseDown(with: event) } }
 
     override func keyDown(with event: NSEvent) {
         if !handleKey(event, list: list) { super.keyDown(with: event) }
@@ -545,6 +608,7 @@ final class FileTable: NSTableView {
         if row >= 0, !selectedRowIndexes.contains(row) { selectRowIndexes([row], byExtendingSelection: false) }
         if row < 0 { deselectAll(nil) }
         guard let list, let host = list.host else { return nil }
+        list.cancelSlowClick()
         if event.modifierFlags.contains(.option), host.elconvoWheel() { return nil }
         return host.contextMenu(for: list.selectedItems)
     }
@@ -558,7 +622,7 @@ final class FileGrid: NSCollectionView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        super.mouseDown(with: event)
+        press(event, list: list) { super.mouseDown(with: event) }
         if event.clickCount == 2, let list, !list.toOpen.isEmpty { list.host?.open(list.toOpen) }
     }
 
@@ -581,6 +645,7 @@ final class FileGrid: NSCollectionView {
             selectionIndexPaths = []
         }
         guard let list, let host = list.host else { return nil }
+        list.cancelSlowClick()
         if event.modifierFlags.contains(.option), host.elconvoWheel() { return nil }
         return host.contextMenu(for: list.selectedItems)
     }
@@ -599,6 +664,7 @@ final class IconItem: NSCollectionViewItem {
         image.imageScaling = .scaleProportionallyUpOrDown
         image.translatesAutoresizingMaskIntoConstraints = false
         let label = NSTextField(wrappingLabelWithString: "")
+        label.isSelectable = false   // a wrapping label is selectable: clicking a name picked its text, not the file
         label.alignment = .center
         label.maximumNumberOfLines = 2
         label.lineBreakMode = .byTruncatingMiddle
@@ -623,6 +689,14 @@ final class IconItem: NSCollectionViewItem {
         imageView?.image = icon
         view.alphaValue = dimmed ? 0.5 : 1
         current = nil
+    }
+
+    /// While its name is typed: one scrolling line on a plain background instead of two wrapped ones.
+    func editing(_ on: Bool) {
+        textField?.usesSingleLineMode = on
+        textField?.lineBreakMode = on ? .byClipping : .byTruncatingMiddle
+        textField?.drawsBackground = on
+        textField?.backgroundColor = .textBackgroundColor
     }
 
     /// Real thumbnails for pictures, videos, PDFs and so on; the type icon stays until one arrives.

@@ -46,7 +46,7 @@ Elxplorer takes the ten most common Finder complaints and answers each one:
 | | |
 |---|---|
 | Open | Enter |
-| Rename | F2 |
+| Rename | F2, or click the name of a file that's already selected |
 | Back / Up | Backspace / ⌘↑ |
 | Cut / Copy / Paste files | ⌘X / ⌘C / ⌘V |
 | Copy as path | ⌥⌘C |

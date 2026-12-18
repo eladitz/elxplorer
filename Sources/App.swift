@@ -245,6 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Cleaner.show(URL(fileURLWithPath: args[i + 2]))
             return
         }
+        if args.contains("--test-click-rename") { ClickRenameTest.run(newWindow); return }
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             let folder = i + 2 < args.count ? URL(fileURLWithPath: args[i + 2]) : Home.url
             let browser = newWindow(folder)
